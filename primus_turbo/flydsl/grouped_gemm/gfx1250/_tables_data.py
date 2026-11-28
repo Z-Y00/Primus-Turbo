@@ -658,17 +658,18 @@ _KWARGS_KEYS = {
     # 16-bit out the persistent walk, which `_keyed_kwargs` drops where it cannot run. Bit-identical.
     "vk_accum": {
         # Muse Spark wgrad fc1 (OUT 8192 x 4096) and fc2 (OUT 4096 x 4096) at 512 / 1024 / 2048 rows per expert
-        # (EP4 / EP8, MBS 1 / 2): the fragment reads co-scheduled with the matrix ops (+4% to +15% on the op).
-        (8192, 4096, 512): {"lds_cosched": 2},
-        (8192, 4096, 1024): {"lds_cosched": 2},
-        (8192, 4096, 2048): {"lds_cosched": 2},
-        (8192, 4096, 4096): {"lds_cosched": 2},
-        (8192, 4096, 8192): {"lds_cosched": 2},
-        (4096, 4096, 512): {"lds_cosched": 2},
-        (4096, 4096, 1024): {"lds_cosched": 2},
-        (4096, 4096, 2048): {"lds_cosched": 2},
-        (4096, 4096, 4096): {"lds_cosched": 2},
-        (4096, 4096, 8192): {"lds_cosched": 2},
+        # (EP4 / EP8, MBS 1 / 2): the fragment reads co-scheduled with the matrix ops (+4% to +15% on the op), and
+        # the tile walk grouped by 4 M tiles (8 for fc1 from 4096 rows per expert): +2% to +12% on the op.
+        (8192, 4096, 512): {"lds_cosched": 2, "group_m": 4},
+        (8192, 4096, 1024): {"lds_cosched": 2, "group_m": 4},
+        (8192, 4096, 2048): {"lds_cosched": 2, "group_m": 4},
+        (8192, 4096, 4096): {"lds_cosched": 2, "group_m": 8},
+        (8192, 4096, 8192): {"lds_cosched": 2, "group_m": 8},
+        (4096, 4096, 512): {"lds_cosched": 2, "group_m": 4},
+        (4096, 4096, 1024): {"lds_cosched": 2, "group_m": 4},
+        (4096, 4096, 2048): {"lds_cosched": 2, "group_m": 4},
+        (4096, 4096, 4096): {"lds_cosched": 2, "group_m": 4},
+        (4096, 4096, 8192): {"lds_cosched": 2, "group_m": 4},
         # Kimi K3.1 Pro wgrad fc1 (OUT 6144 x 3584) and fc2 (OUT 3584 x 3072), into its bf16 main_grad, at the row
         # counts its overwrite sets were tuned at.
         (6144, 3584, 293): _KIMI_VK_ACCUM_FC1,
