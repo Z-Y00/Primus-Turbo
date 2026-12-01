@@ -91,7 +91,8 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
         *,
         token_step=0,
         calls=2,
-        fp32_accum=False
+        fp32_accum=False,
+        fold=False,
     ):
         torch.cuda.set_device(self.device)
         group, rank = dist.group.WORLD, self.rank
@@ -138,6 +139,7 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
                 activation,
                 post_norm_weight=lnw,
                 post_norm_eps=EPS,
+                post_norm_fold=fold,
                 **accum,
             )
             y.backward(dy)
@@ -166,29 +168,35 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
             ]
             assert_snr_all_ranks(self, results, 30, _snr)
 
+    # fold: the norm in the fused GEMM + combine's fold instead of its own kernel between the GEMM and the combine
     @skip_if_lt_x_gpu(2)
-    def test_muse_spark_shape(self):
+    @parametrize("fold", [False, True])
+    def test_muse_spark_shape(self, fold):
         # Muse Spark's latent MoE: hidden (latent) 4096, expert FFN 4096, top-8
-        self._run(1024, 4096, 4096, 16, 8)
+        self._run(1024, 4096, 4096, 16, 8, fold=fold)
 
     @skip_if_lt_x_gpu(2)
-    def test_ragged(self):
+    @parametrize("fold", [False, True])
+    def test_ragged(self, fold):
         # different token counts per rank
-        self._run(333, 4096, 4096, 8, 8, token_step=7)
+        self._run(333, 4096, 4096, 8, 8, token_step=7, fold=fold)
 
     @skip_if_lt_x_gpu(2)
-    def test_fp32_wgrad_accum(self):
+    @parametrize("fold", [False, True])
+    def test_fp32_wgrad_accum(self, fold):
         # dW1 / dW2 added into fp32 main_grad (Megatron's fused wgrad accumulation)
-        self._run(1024, 4096, 4096, 16, 8, calls=1, fp32_accum=True)
+        self._run(1024, 4096, 4096, 16, 8, calls=1, fp32_accum=True, fold=fold)
 
     @skip_if_lt_x_gpu(2)
-    def test_small_hidden(self):
-        self._run(512, 1024, 512, 4, 4)
+    @parametrize("fold", [False, True])
+    def test_small_hidden(self, fold):
+        self._run(512, 1024, 512, 4, 4, fold=fold)
 
     @skip_if_lt_x_gpu(2)
     @parametrize("calls", [3])
-    def test_repeated_calls(self, calls):
-        self._run(256, 2048, 1024, 8, 8, calls=calls)
+    @parametrize("fold", [False, True])
+    def test_repeated_calls(self, calls, fold):
+        self._run(256, 2048, 1024, 8, 8, calls=calls, fold=fold)
 
 
 if __name__ == "__main__":

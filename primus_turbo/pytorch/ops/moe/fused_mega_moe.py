@@ -89,19 +89,19 @@ class FusedMegaMoEFunction(torch.autograd.Function):
     ) -> torch.Tensor:
         with torch.profiler.record_function("fused_mega_moe_forward"):
             # Validate at the op boundary so failures point here, not deep in FlyDSL.
-            assert (
-                x.dim() == 2 and x.is_cuda and x.dtype == torch.bfloat16
-            ), f"x must be 2D bf16 CUDA, got {x.shape}/{x.dtype}"
+            assert x.dim() == 2 and x.is_cuda and x.dtype == torch.bfloat16, (
+                f"x must be 2D bf16 CUDA, got {x.shape}/{x.dtype}"
+            )
             assert w1.is_cuda and w2.is_cuda, "w1/w2 must be CUDA tensors"
-            assert (
-                x.device == w1.device == w2.device == topk_idx.device == topk_weights.device
-            ), "all inputs must share one device"
-            assert (
-                topk_idx.shape[0] == topk_weights.shape[0] == x.shape[0]
-            ), f"token count mismatch: x={x.shape[0]} idx={topk_idx.shape[0]} w={topk_weights.shape[0]}"
-            assert (
-                topk_idx.shape[-1] == topk_weights.shape[-1]
-            ), f"num_topk mismatch: idx={topk_idx.shape[-1]} w={topk_weights.shape[-1]}"
+            assert x.device == w1.device == w2.device == topk_idx.device == topk_weights.device, (
+                "all inputs must share one device"
+            )
+            assert topk_idx.shape[0] == topk_weights.shape[0] == x.shape[0], (
+                f"token count mismatch: x={x.shape[0]} idx={topk_idx.shape[0]} w={topk_weights.shape[0]}"
+            )
+            assert topk_idx.shape[-1] == topk_weights.shape[-1], (
+                f"num_topk mismatch: idx={topk_idx.shape[-1]} w={topk_weights.shape[-1]}"
+            )
 
             num_tokens = x.shape[0]
             num_topk = topk_idx.shape[-1]
@@ -262,9 +262,9 @@ class FusedMegaMoEStage1Function(torch.autograd.Function):
         wgrad_accum_fp32: bool = False,
     ):
         with torch.profiler.record_function("fused_mega_moe_stage1_forward"):
-            assert (
-                x.dim() == 2 and x.is_cuda and x.dtype == torch.bfloat16
-            ), f"x must be 2D bf16 CUDA, got {tuple(x.shape)}/{x.dtype}"
+            assert x.dim() == 2 and x.is_cuda and x.dtype == torch.bfloat16, (
+                f"x must be 2D bf16 CUDA, got {tuple(x.shape)}/{x.dtype}"
+            )
             assert w1.is_cuda and w1.dim() == 3, "w1 must be a 3D CUDA tensor"
             topk_idx = topk_idx.to(torch.int64)
 
@@ -420,6 +420,7 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
         activation: Optional[GLUActivation],
         fuse_wgrad_accum_pattern: Optional[str],
         wgrad_accum_fp32: bool,
+        fold: bool,
         *handle,
     ) -> torch.Tensor:
         from primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_impl import (
@@ -428,13 +429,21 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
 
         with torch.profiler.record_function("fused_mega_moe_stage2_post_norm_forward"):
             assert is_gfx1250(), "the post-norm Mega MoE stage2 runs on gfx1250 only"
-            assert (
-                w2.is_cuda and w2.dim() == 3 and w2.dtype == torch.bfloat16
-            ), "w2 must be a 3D bf16 CUDA tensor"
+            assert w2.is_cuda and w2.dim() == 3 and w2.dtype == torch.bfloat16, (
+                "w2 must be a 3D bf16 CUDA tensor"
+            )
             assert norm_weight.shape == (w2.shape[1],), f"norm_weight must be [{w2.shape[1]}]"
             handle = DispatchHandle(*handle)
             y, act, l2, rstd = stage2_post_norm_forward(
-                l1_out, w2, handle, topk_idx.to(torch.int64), dispatch_weights, norm_weight, eps, activation
+                l1_out,
+                w2,
+                handle,
+                topk_idx.to(torch.int64),
+                dispatch_weights,
+                norm_weight,
+                eps,
+                activation,
+                fold=fold,
             )
             ctx.set_materialize_grads(False)
             if any(ctx.needs_input_grad):
@@ -474,13 +483,14 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
                 dw2_out=ctx.w2_main_grad,
             )
             # grads for (l1_out, dispatch_weights, topk_idx, w2, norm_weight, eps, group, activation,
-            # fuse_wgrad_accum_pattern, wgrad_accum_fp32, *handle)
+            # fuse_wgrad_accum_pattern, wgrad_accum_fp32, fold, *handle)
             return (
                 grad_l1,
                 grad_gate,
                 None,
                 _fused_wgrad(dW2, ctx.w2_main_grad, w2),
                 d_norm_weight,
+                None,
                 None,
                 None,
                 None,
@@ -527,6 +537,7 @@ def fused_mega_moe_stage2(
     post_norm_weight: Optional[torch.Tensor] = None,
     post_norm_eps: float = 1e-5,
     wgrad_accum_fp32: bool = False,
+    post_norm_fold: bool = False,
 ) -> torch.Tensor:
     """Stage2 gate-down. Consumes stage1's ``(l1_out, dispatch_weights, handle)``; returns y.
 
@@ -541,6 +552,9 @@ def fused_mega_moe_stage2(
     it, ``y = sum_k round(n_k * p_k)`` with ``n = round(RMSNorm(round((act @ w2^T) * (1 + post_norm_weight)),
     post_norm_eps))`` and ``act`` unweighted; the norm weight gets its gradient. ``wgrad_accum_fp32`` (post norm
     only, as for :func:`fused_mega_moe_stage1`) lets dW2 accumulate into an fp32 ``main_grad`` too.
+    ``post_norm_fold`` runs the L2 GEMM as Mega's fused GEMM + combine with the norm applied per row in the
+    combine's fold, so the combine overlaps the GEMM (same roundings); by default the generic grouped GEMM, the
+    norm and the combine run one after another.
     """
     if post_norm_weight is not None:
         if fc1_bias is not None or fc2_bias is not None:
@@ -556,10 +570,11 @@ def fused_mega_moe_stage2(
             activation,
             fuse_wgrad_accum_pattern,
             wgrad_accum_fp32,
+            post_norm_fold,
             *handle,
         )
-    if wgrad_accum_fp32:
-        raise ValueError("fused_mega_moe_stage2: wgrad_accum_fp32 needs post_norm_weight")
+    if wgrad_accum_fp32 or post_norm_fold:
+        raise ValueError("fused_mega_moe_stage2: wgrad_accum_fp32 and post_norm_fold need post_norm_weight")
     # topk_weights stays for API compatibility; stage2 gets the routing weights through dispatch_weights
     return FusedMegaMoEStage2Function.apply(
         l1_out,

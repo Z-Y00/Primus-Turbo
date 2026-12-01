@@ -204,14 +204,23 @@ def stage2_post_norm_forward(
     norm_weight: torch.Tensor,
     eps: float,
     activation=None,
+    fold: bool = False,
 ):
     """Activation + L2 GEMM + post norm with the routing weight + combine.
 
     Returns ``(y [tokens, hidden], act, l2, rstd)``: ``act`` (the unweighted activation, dW2's operand), ``l2``
-    (the L2 output before the norm) and ``rstd`` (per pool row) for :func:`stage2_post_norm_backward`."""
+    (the L2 output before the norm) and ``rstd`` (per pool row) for :func:`stage2_post_norm_backward`.
+
+    ``fold``: Mega's fused L2 GEMM + combine, the norm applied per row in the combine's fold, so the combine
+    overlaps the GEMM; otherwise the generic grouped GEMM, the norm and the combine run one after another."""
     act = swiglu_flydsl_kernel(
         l1_out, num_tile_blocks=handle.num_tile_blocks, scale=None, activation=activation
     )
+    if fold:
+        y, l2, rstd = gemm_combine_nt_gfx1250(
+            act, w2, handle, topk_idx, post_norm=(norm_weight, dispatch_weights, eps)
+        )
+        return y, act, l2, rstd
     l2 = grouped_gemm_bf16_nt(act, w2, handle.num_tokens_per_expert_prefix)
     rows, hidden = l2.shape
     num_recv = int(_dispatch_token_rows())

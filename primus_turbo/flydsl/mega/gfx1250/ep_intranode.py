@@ -14,6 +14,7 @@
 from typing import Optional
 
 import flydsl.expr as fx
+import flydsl.expr.math as fmath
 from flydsl._mlir.dialects import vector as _vector
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import arith, const_expr, range_constexpr
@@ -306,6 +307,88 @@ def _sum_pool_rows(
         )
 
 
+def _wave_sum_f32(value, warp):
+    """Butterfly sum of one f32 across the ``warp`` lanes of a wave."""
+    value = fx.arith.ArithValue(value)
+    distance = 1
+    while distance < warp:
+        value = value.addf(fx.arith.ArithValue(value.shuffle_xor(distance, warp)))
+        distance *= 2
+    return value
+
+
+def _sum_pool_rows_post_norm(
+    pool_rows, l2_ptr, combine_token_res, dst_base, lane_col, hidden, post_norm, warp
+):
+    """:func:`_sum_pool_rows` of each present row's post norm with its routing weight, also storing its rstd.
+
+    Each present row ``y`` (bf16) becomes ``round(round(s * rstd) * p)`` with ``s = round(y * (1 + w))`` and
+    ``rstd = 1 / sqrt(mean(s * s) + eps)``, the roundings of ``mega_post_expert_norm_kernel``'s forward; the rows
+    are summed in f32 in the order the plain fold sums them. ``post_norm`` = ``(norm_weight_res, weight_res,
+    rstd_res, rstd_dropped, eps)``: the bf16 norm weight [hidden], the f32 routing weight and the f32 rstd, one per
+    pool row, and an rstd index past that resource (a store there is dropped)."""
+    norm_weight_res, weight_res, rstd_res, rstd_dropped, eps = post_norm
+    cols_per_step = warp * _PVEC
+    assert hidden % cols_per_step == 0, "the post norm reads whole rows of warp * 8 columns"
+    f32_vec = fx.T.vec(_PVEC, fx.T.f32)
+    bf16_vec = fx.T.vec(_PVEC, fx.T.bf16)
+    row_bytes = hidden * 2
+    cols = [fx.Int32(chunk * cols_per_step) + lane_col for chunk in range(hidden // cols_per_step)]
+    one = fx.arith.constant_vector(1.0, f32_vec)
+    lane_id = lane_col // fx.Int32(_PVEC)
+
+    rows = []
+    for k, pool_row in enumerate(pool_rows):
+        is_present = True if k == 0 else pool_row >= fx.Int32(0)
+        safe_row = pool_row if k == 0 else arith.select(is_present, pool_row, pool_rows[0])
+        rows.append((safe_row, is_present, _pool_row_resource(l2_ptr, safe_row, row_bytes, is_present)))
+
+    def scaled(row_res, col):
+        # s = round(y * (1 + w)), back in f32
+        y = fx.arith.extf(
+            f32_vec,
+            buffer_load(row_res, col, vec_width=_PVEC, dtype=fx.T.bf16, cache_modifier=CPOL_DEVICE_STREAM),
+        )
+        w = fx.arith.extf(f32_vec, buffer_load(norm_weight_res, col, vec_width=_PVEC, dtype=fx.T.bf16))
+        return fx.arith.extf(f32_vec, fx.arith.trunc_f(bf16_vec, fx.arith.mulf(y, fx.arith.addf(one, w))))
+
+    # pass 1: each row's rstd from the sum of squares of s over the whole row
+    scales = []
+    for safe_row, is_present, row_res in rows:
+        sum_sq = None
+        for col in cols:
+            s = scaled(row_res, col)
+            part = fx.arith.ArithValue(
+                _vector.reduction(fx.T.f32, _vector.CombiningKind.ADD, fx.arith.mulf(s, s))
+            )
+            sum_sq = part if sum_sq is None else sum_sq.addf(part)
+        mean = fx.arith.divf(_wave_sum_f32(sum_sq, warp), fx.arith.constant(float(hidden), type=fx.T.f32))
+        # IEEE sqrt and divide (no fast-math), as the Triton norm's sqrt_rn / div_rn
+        root = fmath.sqrt(fx.arith.addf(mean, fx.arith.constant(float(eps), type=fx.T.f32)))
+        rstd = fx.arith.divf(fx.arith.constant(1.0, type=fx.T.f32), root)
+        rstd_dst = arith.select(lane_id == fx.Int32(0), safe_row, rstd_dropped)
+        if is_present is not True:
+            rstd_dst = arith.select(is_present, rstd_dst, rstd_dropped)
+        buffer_store(rstd, rstd_res, rstd_dst)
+        weight = buffer_load(weight_res, safe_row, vec_width=1, dtype=fx.T.f32)
+        scales.append((_vector.broadcast(f32_vec, rstd), _vector.broadcast(f32_vec, weight)))
+
+    # pass 2: n = round(s * rstd), round(n * p), summed over the rows; an absent row reads 0
+    for col in cols:
+        row_sum = None
+        for (safe_row, is_present, row_res), (rstd, weight) in zip(rows, scales):
+            n = fx.arith.extf(f32_vec, fx.arith.trunc_f(bf16_vec, fx.arith.mulf(scaled(row_res, col), rstd)))
+            term = fx.arith.extf(f32_vec, fx.arith.trunc_f(bf16_vec, fx.arith.mulf(n, weight)))
+            row_sum = term if row_sum is None else fx.arith.addf(row_sum, term)
+        # publish to a remote agent
+        buffer_store(
+            fx.arith.trunc_f(bf16_vec, row_sum),
+            combine_token_res,
+            dst_base + col,
+            cache_modifier=CPOL_SYSTEM_STREAM,
+        )
+
+
 @ASTRewriter.transform
 def combine_bf16_tile(
     sym: SymBuffer,
@@ -325,11 +408,14 @@ def combine_bf16_tile(
     has_grad_gate: bool = False,
     bias: Optional[tuple] = None,
     block_threads: int = _BLOCK_THREADS,
+    post_norm: Optional[tuple] = None,
 ):
     """Push each fold row in [first_fold_row, +num_fold_rows) as its recv token's sum to the primary route.
 
     ``l2_ptr`` (i64) is this rank's L2 GEMM output, one row per pool row; only this rank reads it.
-    ``bias``: the experts' fc2 bias, see :func:`_sum_pool_rows`."""
+    ``bias``: the experts' fc2 bias, see :func:`_sum_pool_rows`. ``post_norm``: each row normalized and weighted
+    before the sum, see :func:`_sum_pool_rows_post_norm`."""
+    assert bias is None or post_norm is None, "the post norm takes no bias"
     hidden = int(workspace.hidden)
     num_topk = int(workspace.num_topk)
     # A copy warp is one hardware wave: a row's flag goes out after this wave's own stores
@@ -401,7 +487,11 @@ def combine_bf16_tile(
 
     def push_payload(fold_row, pool_rows, dst_route):
         dst_base = dst_route * fx.Int32(hidden)
-        if const_expr(bias is not None):
+        if const_expr(post_norm is not None):
+            _sum_pool_rows_post_norm(
+                pool_rows, l2_ptr, combine_token_res, dst_base, lane_col, hidden, post_norm, warp
+            )
+        elif const_expr(bias is not None):
             # a bias term rides the sum, so with one the single-row copy has nothing to offer
             _sum_pool_rows(
                 pool_rows, l2_ptr, combine_token_res, dst_base, dropped_base, lane_col, hidden, bias, warp
