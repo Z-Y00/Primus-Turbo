@@ -325,13 +325,16 @@ def _sum_pool_rows_post_norm(
     Each present row ``y`` (bf16) becomes ``round(round(s * rstd) * p)`` with ``s = round(y * (1 + w))`` and
     ``rstd = 1 / sqrt(mean(s * s) + eps)``, the roundings of ``mega_post_expert_norm_kernel``'s forward; the rows
     are summed in f32 in the order the plain fold sums them. ``post_norm`` = ``(norm_weight_res, weight_res,
-    rstd_res, rstd_dropped, eps)``: the bf16 norm weight [hidden], the f32 routing weight and the f32 rstd, one per
-    pool row, and an rstd index past that resource (a store there is dropped)."""
-    norm_weight_res, weight_res, rstd_res, rstd_dropped, eps = post_norm
+    rstd_res, rstd_dropped, eps, sumsq)``: the bf16 norm weight [hidden], the f32 routing weight and the f32 rstd,
+    one per pool row, an rstd index past that resource (a store there is dropped), and ``sumsq`` =
+    ``(sumsq_res, num_blocks)``, the per-row partial sums of ``s * s`` the GEMM tiles left (``num_blocks`` f32 per
+    pool row, summed here in block order), or None to sum ``s * s`` over a first read of the rows."""
+    norm_weight_res, weight_res, rstd_res, rstd_dropped, eps, sumsq = post_norm
     cols_per_step = warp * _PVEC
     assert hidden % cols_per_step == 0, "the post norm reads whole rows of warp * 8 columns"
     f32_vec = fx.T.vec(_PVEC, fx.T.f32)
     bf16_vec = fx.T.vec(_PVEC, fx.T.bf16)
+    f32 = fx.T.f32
     row_bytes = hidden * 2
     cols = [fx.Int32(chunk * cols_per_step) + lane_col for chunk in range(hidden // cols_per_step)]
     one = fx.arith.constant_vector(1.0, f32_vec)
@@ -343,41 +346,64 @@ def _sum_pool_rows_post_norm(
         safe_row = pool_row if k == 0 else arith.select(is_present, pool_row, pool_rows[0])
         rows.append((safe_row, is_present, _pool_row_resource(l2_ptr, safe_row, row_bytes, is_present)))
 
-    def scaled(row_res, col):
-        # s = round(y * (1 + w)), back in f32
-        y = fx.arith.extf(
-            f32_vec,
-            buffer_load(row_res, col, vec_width=_PVEC, dtype=fx.T.bf16, cache_modifier=CPOL_DEVICE_STREAM),
-        )
+    def norm_weight_plus_one(col):
         w = fx.arith.extf(f32_vec, buffer_load(norm_weight_res, col, vec_width=_PVEC, dtype=fx.T.bf16))
-        return fx.arith.extf(f32_vec, fx.arith.trunc_f(bf16_vec, fx.arith.mulf(y, fx.arith.addf(one, w))))
+        return fx.arith.addf(one, w)
 
-    # pass 1: each row's rstd from the sum of squares of s over the whole row
-    scales = []
-    for safe_row, is_present, row_res in rows:
-        sum_sq = None
-        for col in cols:
-            s = scaled(row_res, col)
-            part = fx.arith.ArithValue(
-                _vector.reduction(fx.T.f32, _vector.CombiningKind.ADD, fx.arith.mulf(s, s))
+    def scaled(row_res, col, wp1):
+        # s = round(y * (1 + w)), back in f32
+        y = buffer_load(row_res, col, vec_width=_PVEC, dtype=fx.T.bf16, cache_modifier=CPOL_DEVICE_STREAM)
+        return fx.arith.extf(
+            f32_vec, fx.arith.trunc_f(bf16_vec, fx.arith.mulf(fx.arith.extf(f32_vec, y), wp1))
+        )
+
+    if sumsq is not None:
+        # each row's sum of s * s from the GEMM tiles' partials: lane b holds block b's
+        sumsq_res, num_blocks = sumsq
+        assert num_blocks <= warp, "one partial per lane"
+        sum_sqs = []
+        for safe_row, _, _ in rows:
+            idx = arith.select(
+                lane_id < fx.Int32(num_blocks), safe_row * fx.Int32(num_blocks) + lane_id, fx.Int32(-1)
             )
-            sum_sq = part if sum_sq is None else sum_sq.addf(part)
-        mean = fx.arith.divf(_wave_sum_f32(sum_sq, warp), fx.arith.constant(float(hidden), type=fx.T.f32))
+            # written by the same-agent GEMM tiles, as the rows
+            part = buffer_load(sumsq_res, idx, vec_width=1, dtype=f32, cache_modifier=CPOL_DEVICE_STREAM)
+            part = arith.select(lane_id < fx.Int32(num_blocks), part, fx.arith.constant(0.0, type=f32))
+            sum_sqs.append(_wave_sum_f32(part, warp))
+    else:
+        # a first read of each row: its sum of s * s, one f32 per lane, then across the wave
+        lane_sums = [None] * len(rows)
+        for col in cols:
+            wp1 = norm_weight_plus_one(col)
+            for k, (_, _, row_res) in enumerate(rows):
+                s = scaled(row_res, col, wp1)
+                part = fx.arith.ArithValue(
+                    _vector.reduction(f32, _vector.CombiningKind.ADD, fx.arith.mulf(s, s))
+                )
+                lane_sums[k] = part if lane_sums[k] is None else lane_sums[k].addf(part)
+        sum_sqs = [_wave_sum_f32(lane_sum, warp) for lane_sum in lane_sums]
+
+    scales = []
+    for (safe_row, is_present, _), sum_sq in zip(rows, sum_sqs):
+        mean = fx.arith.divf(sum_sq, fx.arith.constant(float(hidden), type=f32))
         # IEEE sqrt and divide (no fast-math), as the Triton norm's sqrt_rn / div_rn
-        root = fmath.sqrt(fx.arith.addf(mean, fx.arith.constant(float(eps), type=fx.T.f32)))
-        rstd = fx.arith.divf(fx.arith.constant(1.0, type=fx.T.f32), root)
+        root = fmath.sqrt(fx.arith.addf(mean, fx.arith.constant(float(eps), type=f32)))
+        rstd = fx.arith.divf(fx.arith.constant(1.0, type=f32), root)
         rstd_dst = arith.select(lane_id == fx.Int32(0), safe_row, rstd_dropped)
         if is_present is not True:
             rstd_dst = arith.select(is_present, rstd_dst, rstd_dropped)
         buffer_store(rstd, rstd_res, rstd_dst)
-        weight = buffer_load(weight_res, safe_row, vec_width=1, dtype=fx.T.f32)
+        weight = buffer_load(weight_res, safe_row, vec_width=1, dtype=f32)
         scales.append((_vector.broadcast(f32_vec, rstd), _vector.broadcast(f32_vec, weight)))
 
-    # pass 2: n = round(s * rstd), round(n * p), summed over the rows; an absent row reads 0
+    # n = round(s * rstd), round(n * p), summed over the rows; an absent row reads 0
     for col in cols:
+        wp1 = norm_weight_plus_one(col)
         row_sum = None
-        for (safe_row, is_present, row_res), (rstd, weight) in zip(rows, scales):
-            n = fx.arith.extf(f32_vec, fx.arith.trunc_f(bf16_vec, fx.arith.mulf(scaled(row_res, col), rstd)))
+        for (_, _, row_res), (rstd, weight) in zip(rows, scales):
+            n = fx.arith.extf(
+                f32_vec, fx.arith.trunc_f(bf16_vec, fx.arith.mulf(scaled(row_res, col, wp1), rstd))
+            )
             term = fx.arith.extf(f32_vec, fx.arith.trunc_f(bf16_vec, fx.arith.mulf(n, weight)))
             row_sum = term if row_sum is None else fx.arith.addf(row_sum, term)
         # publish to a remote agent

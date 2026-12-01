@@ -56,6 +56,7 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import arith as std_arith
 from flydsl._mlir.dialects import llvm as _llvm
 from flydsl._mlir.dialects import rocdl as _rocdl
+from flydsl._mlir.dialects import vector as _vector
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.arith import _to_raw as _raw
@@ -74,6 +75,7 @@ from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import (
     _workgroup_barrier,
 )
 from primus_turbo.flydsl.utils.buffer_ops import (
+    buffer_load,
     buffer_store,
     create_buffer_resource_from_addr,
 )
@@ -136,6 +138,16 @@ def check_gather_rows(a_rows: int, lda: int, tile_m: int, tile_k: int):
     assert a_rows * lda * EB + tile_m * (tile_k * EB + LDS_PAD) < 2**32, "A too big for 32-bit row offsets"
 
 
+def _lane_group_sum(value, lanes: int):
+    """Butterfly sum of one f32 over each aligned group of ``lanes`` lanes of a wave."""
+    value = fx.arith.ArithValue(value)
+    distance = 1
+    while distance < lanes:
+        value = value.addf(fx.arith.ArithValue(value.shuffle_xor(distance, WAVE)))
+        distance *= 2
+    return value
+
+
 # ── the tile ─────────────────────────────────────────────────────────────────
 
 
@@ -172,6 +184,7 @@ def nt_gemm_tile(
     issue_first: bool = False,
     lds_cosched: bool = False,
     edge_a_cache_modifier: int = 0,
+    row_sumsq=None,
 ):
     """One ``tile_m x tile_n`` block; must be called by all ``m_warp * n_warp`` waves.
 
@@ -191,6 +204,10 @@ def nt_gemm_tile(
     sub-step, holding the running sub-step's fragments live to its end.
     ``edge_a_cache_modifier`` (gather only) is the cache policy of the first and the last k-tile's A
     loads, where a gathered row can share a cache line with its neighbour (see ``GATHER_LINE_BYTES``).
+    ``row_sumsq`` = ``(norm_weight_res, sumsq_res, sumsq_idx0, sumsq_stride, sumsq_dropped)`` also stores, per row
+    ``r`` of the tile, the f32 sum over its columns of ``round(c * (1 + w))**2`` (``c`` the stored bf16 value, ``w``
+    the bf16 norm weight at the C column) at index ``sumsq_idx0 + r * sumsq_stride`` of ``sumsq_res``; a row past
+    ``m_rows`` goes to ``sumsq_dropped``, past the resource.
     """
     KB = tile_k * EB
     KSB = WMMA_K * EB
@@ -516,14 +533,31 @@ def nt_gemm_tile(
     c_res = create_buffer_resource_from_addr(c_addr, num_records_bytes=m_ext * fx.Int32(ldc * EB))
     dropped = m_ext * fx.Int32(ldc // 2)  # first word past num_records: the store is dropped
     lds_c = fx.Int32(_bidx(base_ptr))
+    if const_expr(row_sumsq is not None):
+        # a row's chunks are consecutive lanes of one wave, so its sum is a butterfly over them
+        assert WAVE % chunks_per_row == 0 and block % chunks_per_row == 0, "a tile row in one wave"
+        ss_w_res, ss_res, ss_idx0, ss_stride, ss_dropped = row_sumsq
+        f32v8, bf16v8 = T.vec(8, T.f32), T.vec(8, T.bf16)
+        ones = fx.arith.constant_vector(1.0, f32v8)
     for i in range_constexpr(tile_m * chunks_per_row // block):
         chunk = tid + fx.Int32(i * block)
         row = chunk // fx.Int32(chunks_per_row)
         c16 = chunk % fx.Int32(chunks_per_row)
         v = lds_load_b128(lds_c, row * fx.Int32(tile_n * EB) + c16 * fx.Int32(16))
         word = row * fx.Int32(ldc // 2) + c16 * fx.Int32(4)
-        word = (c16 * fx.Int32(8) < n_ext).select(word, dropped)
+        in_n = c16 * fx.Int32(8) < n_ext
+        word = in_n.select(word, dropped)
         buffer_store(v, c_res, word, cache_modifier=c_cache_modifier)
+        if const_expr(row_sumsq is not None):
+            y = fx.arith.extf(f32v8, _vector.bitcast(bf16v8, _raw(v)))
+            col = in_n.select(blk_n + c16 * fx.Int32(8), fx.Int32(0))
+            w = fx.arith.extf(f32v8, buffer_load(ss_w_res, col, vec_width=8, dtype=T.bf16))
+            s = fx.arith.extf(f32v8, fx.arith.trunc_f(bf16v8, fx.arith.mulf(y, fx.arith.addf(ones, w))))
+            sq = fx.arith.ArithValue(_vector.reduction(T.f32, _vector.CombiningKind.ADD, fx.arith.mulf(s, s)))
+            sq = _lane_group_sum(in_n.select(sq, fx.arith.constant(0.0, type=T.f32)), chunks_per_row)
+            ss_idx = (c16 == fx.Int32(0)).select(ss_idx0 + row * fx.Int32(ss_stride), ss_dropped)
+            ss_idx = (row < m_ext).select(ss_idx, ss_dropped)
+            buffer_store(sq, ss_res, ss_idx, cache_modifier=c_cache_modifier)
 
 
 # ── standalone launcher: one tile per (pool block, N block) ──────────────────

@@ -121,6 +121,7 @@ def _launch_gemm_combine_nt(
     arg_norm_weight: fx.Pointer,
     arg_route_weight: fx.Pointer,
     arg_rstd: fx.Pointer,
+    arg_sumsq: fx.Pointer,
     sym_buffer,
     stream: fx.Stream,
     grid_size: fx.Int32,
@@ -221,6 +222,7 @@ def _launch_gemm_combine_nt(
         arg_norm_weight: fx.Pointer,
         arg_route_weight: fx.Pointer,
         arg_rstd: fx.Pointer,
+        arg_sumsq: fx.Pointer,
         sym_buffer,
     ):
         if const_expr(wmma_b2b):
@@ -318,6 +320,19 @@ def _launch_gemm_combine_nt(
                 issue_first=bool(issue_first),
                 lds_cosched=bool(lds_cosched),
                 i32_n=fx.Int32(N),
+                row_sumsq=(
+                    (
+                        create_buffer_resource_from_addr(_addr(arg_norm_weight), num_records_bytes=N * EB),
+                        create_buffer_resource_from_addr(
+                            _addr(arg_sumsq), num_records_bytes=MAX_TILES * BLOCK_M * N_BLOCKS_N * 4
+                        ),
+                        m_row * fx.Int32(N_BLOCKS_N) + block_n,
+                        N_BLOCKS_N,
+                        fx.Int32(MAX_TILES * BLOCK_M * N_BLOCKS_N),
+                    )
+                    if HAS_POST_NORM
+                    else None
+                ),
             )
             # every wave's C stores retire before the flag; two rendezvous, which LLVM would fold
             wait_mem_all()
@@ -438,6 +453,15 @@ def _launch_gemm_combine_nt(
                             ),
                             fx.Int32(MAX_TILES * BLOCK_M),
                             POST_NORM_EPS,
+                            # the GEMM tiles' row partials; a combine-only launch reads the rows twice instead
+                            None
+                            if COMBINE_ONLY
+                            else (
+                                create_buffer_resource_from_addr(
+                                    _addr(arg_sumsq), num_records_bytes=MAX_TILES * BLOCK_M * N_BLOCKS_N * 4
+                                ),
+                                N_BLOCKS_N,
+                            ),
                         )
                         if HAS_POST_NORM
                         else None
@@ -533,6 +557,7 @@ def _launch_gemm_combine_nt(
         arg_norm_weight,
         arg_route_weight,
         arg_rstd,
+        arg_sumsq,
         sym_buffer,
     ).launch(grid=(grid_size, 1, 1), block=(block, 1, 1), stream=stream)
 
@@ -548,7 +573,7 @@ def _chunk_counter(device: torch.device) -> torch.Tensor:
     return torch.zeros(2, dtype=torch.int32, device=device)
 
 
-_CONSTEXPR0 = 29
+_CONSTEXPR0 = 30
 
 
 def gemm_combine_nt_gfx1250(
@@ -658,6 +683,12 @@ def gemm_combine_nt_gfx1250(
         assert N % 256 == 0, "the post norm reads whole rows of 256 columns"
         norm_weight, route_weight = norm_weight.contiguous(), route_weight.contiguous()
         rstd = torch.empty(int(symm.num_max_pool_tokens), dtype=torch.float32, device=act.device)
+        # each GEMM tile's per-row sums of squares, read by the fold
+        sumsq = (
+            rstd
+            if combine_only
+            else torch.empty(rows, (N + tile_n - 1) // tile_n, dtype=torch.float32, device=act.device)
+        )
     # local stage of the L2 output: only this rank's combine workgroups read it
     l2 = act if combine_only else torch.empty(rows, N, dtype=torch.bfloat16, device=act.device)
     args = (
@@ -688,6 +719,7 @@ def gemm_combine_nt_gfx1250(
         _as_ptr(norm_weight if has_post_norm else out),
         _as_ptr(route_weight if has_post_norm else out),
         _as_ptr(rstd if has_post_norm else out),
+        _as_ptr(sumsq if has_post_norm else out),
         symm.get_sym_buffer(),
         torch.cuda.current_stream(),
         # GEMM tiles of this call's pool (the prologue's num_tile_blocks), then the combine
