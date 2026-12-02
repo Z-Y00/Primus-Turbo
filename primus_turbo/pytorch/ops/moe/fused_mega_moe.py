@@ -421,6 +421,7 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
         fuse_wgrad_accum_pattern: Optional[str],
         wgrad_accum_fp32: bool,
         fold: bool,
+        recompute: bool,
         *handle,
     ) -> torch.Tensor:
         from primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_impl import (
@@ -452,7 +453,9 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
                 ctx.w2_main_grad = _wgrad_accum_target(
                     w2, fuse_wgrad_accum_pattern, ctx.needs_input_grad[3], allow_fp32=wgrad_accum_fp32
                 )
-                ctx.save_for_backward(l1_out, act, l2, rstd, dispatch_weights, norm_weight, w2)
+                # recompute: the backward rebuilds the activation and the L2 output from l1_out
+                saved = (None, None) if recompute else (act, l2)
+                ctx.save_for_backward(l1_out, *saved, rstd, dispatch_weights, norm_weight, w2)
             return y
 
     @staticmethod
@@ -483,13 +486,14 @@ class _FusedMegaMoEStage2PostNormFunction(torch.autograd.Function):
                 dw2_out=ctx.w2_main_grad,
             )
             # grads for (l1_out, dispatch_weights, topk_idx, w2, norm_weight, eps, group, activation,
-            # fuse_wgrad_accum_pattern, wgrad_accum_fp32, fold, *handle)
+            # fuse_wgrad_accum_pattern, wgrad_accum_fp32, fold, recompute, *handle)
             return (
                 grad_l1,
                 grad_gate,
                 None,
                 _fused_wgrad(dW2, ctx.w2_main_grad, w2),
                 d_norm_weight,
+                None,
                 None,
                 None,
                 None,
@@ -538,6 +542,7 @@ def fused_mega_moe_stage2(
     post_norm_eps: float = 1e-5,
     wgrad_accum_fp32: bool = False,
     post_norm_fold: bool = False,
+    post_norm_recompute: bool = False,
 ) -> torch.Tensor:
     """Stage2 gate-down. Consumes stage1's ``(l1_out, dispatch_weights, handle)``; returns y.
 
@@ -554,7 +559,9 @@ def fused_mega_moe_stage2(
     only, as for :func:`fused_mega_moe_stage1`) lets dW2 accumulate into an fp32 ``main_grad`` too.
     ``post_norm_fold`` runs the L2 GEMM as Mega's fused GEMM + combine with the norm applied per row in the
     combine's fold, so the combine overlaps the GEMM (same roundings); by default the generic grouped GEMM, the
-    norm and the combine run one after another.
+    norm and the combine run one after another. ``post_norm_recompute`` saves neither the activation nor the L2
+    output for the backward (``[pool rows, inter + hidden]`` bf16 per layer), which recomputes them from ``l1_out``:
+    the activation bit-identically, the L2 output with the generic grouped GEMM (one more GEMM).
     """
     if post_norm_weight is not None:
         if fc1_bias is not None or fc2_bias is not None:
@@ -571,10 +578,13 @@ def fused_mega_moe_stage2(
             fuse_wgrad_accum_pattern,
             wgrad_accum_fp32,
             post_norm_fold,
+            post_norm_recompute,
             *handle,
         )
-    if wgrad_accum_fp32 or post_norm_fold:
-        raise ValueError("fused_mega_moe_stage2: wgrad_accum_fp32 and post_norm_fold need post_norm_weight")
+    if wgrad_accum_fp32 or post_norm_fold or post_norm_recompute:
+        raise ValueError(
+            "fused_mega_moe_stage2: wgrad_accum_fp32, post_norm_fold and post_norm_recompute need post_norm_weight"
+        )
     # topk_weights stays for API compatibility; stage2 gets the routing weights through dispatch_weights
     return FusedMegaMoEStage2Function.apply(
         l1_out,

@@ -93,6 +93,7 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
         calls=2,
         fp32_accum=False,
         fold=False,
+        recompute=False,
     ):
         torch.cuda.set_device(self.device)
         group, rank = dist.group.WORLD, self.rank
@@ -140,6 +141,7 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
                 post_norm_weight=lnw,
                 post_norm_eps=EPS,
                 post_norm_fold=fold,
+                post_norm_recompute=recompute,
                 **accum,
             )
             y.backward(dy)
@@ -186,6 +188,12 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
     def test_fp32_wgrad_accum(self, fold):
         # dW1 / dW2 added into fp32 main_grad (Megatron's fused wgrad accumulation)
         self._run(1024, 4096, 4096, 16, 8, calls=1, fp32_accum=True, fold=fold)
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("fold", [False, True])
+    def test_recompute(self, fold):
+        # the backward rebuilds the activation and the L2 output instead of reading saved ones
+        self._run(1024, 4096, 4096, 16, 8, recompute=True, fold=fold)
 
     @skip_if_lt_x_gpu(2)
     @parametrize("fold", [False, True])

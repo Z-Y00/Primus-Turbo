@@ -265,8 +265,15 @@ def stage2_post_norm_backward(
 
     Returns ``(grad_l1, grad_gate, dW2, d_norm_weight)``: ``grad_gate`` (f32 per pool row) is the routing-weight
     gradient stage1's backward combines into ``grad_topk_weights``. With ``dw2_out`` (bf16, w2's shape) dW2 is
-    added into it and returned as None."""
+    added into it and returned as None. ``act`` / ``l2`` None recompute them from ``l1_out`` (the activation,
+    bit-identical) and with the generic grouped GEMM, for a forward that did not save them."""
     token_buffer = dispatch_only_gfx1250(grad_y.contiguous().to(torch.bfloat16), handle)
+    if act is None:
+        act = swiglu_flydsl_kernel(
+            l1_out, num_tile_blocks=handle.num_tile_blocks, scale=None, activation=activation
+        )
+    if l2 is None:
+        l2 = grouped_gemm_bf16_nt(act, w2, handle.num_tokens_per_expert_prefix)
     rows, hidden = l2.shape
     num_recv = token_buffer.shape[0]
     dl2 = torch.empty_like(l2)
