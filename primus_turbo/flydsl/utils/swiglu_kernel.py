@@ -64,12 +64,21 @@ def _clampv(x, lo, hi):
 
 
 def _tanh(x, vtype):
-    """``tanh(x) = 1 - 2 / (exp(2 x) + 1)``: FlyDSL 0.3.4's ``math.tanh`` lowers to a libcall AMDGPU does not have.
-    Saturates to exactly +-1 where ``exp`` overflows / underflows; near 0 the cancellation costs ~1e-7 absolute,
-    far below the bf16 rounding of the activation."""
+    """tanh without FlyDSL 0.3.4's ``math.tanh`` (it lowers to a libcall AMDGPU does not have): its odd Taylor
+    polynomial for ``|x| < 0.25`` (next term 62 x^9 / 2835, ~3e-7 relative), ``1 - 2 / (exp(2 x) + 1)`` above
+    (|tanh| >= 0.24 there, so the ~6e-8 absolute error of that form is ~3e-7 relative too). Saturates to exactly
+    +-1 where ``exp`` overflows / underflows."""
     one = fx.arith.constant_vector(1.0, vtype)
     e = fmath.exp(_mul_const(x, 2.0, vtype))
-    return fx.arith.subf(one, fx.arith.divf(fx.arith.constant_vector(2.0, vtype), fx.arith.addf(e, one)))
+    big = fx.arith.subf(one, fx.arith.divf(fx.arith.constant_vector(2.0, vtype), fx.arith.addf(e, one)))
+    x2 = fx.arith.mulf(x, x)
+    poly = fx.arith.constant_vector(-17.0 / 315.0, vtype)
+    for c in (2.0 / 15.0, -1.0 / 3.0, 1.0):
+        poly = fx.arith.addf(fx.arith.mulf(poly, x2), fx.arith.constant_vector(c, vtype))
+    small = fx.arith.mulf(x, poly)
+    abs_x = fx.arith.maximumf(x, fx.arith.mulf(x, fx.arith.constant_vector(-1.0, vtype)))
+    is_small = fx.arith.cmpf(fx.arith.CmpFPredicate.OLT, abs_x, fx.arith.constant_vector(0.25, vtype))
+    return fx.arith.select(is_small, small, big)
 
 
 def _soft(x, bound, vtype):
