@@ -23,7 +23,6 @@ dW1 / dW2 accumulate through the generic gfx1250 variable-K (:func:`stage1_backw
 from typing import Optional
 
 import torch
-import triton
 
 from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_dispatch import (
     grouped_gemm_bf16_nn,
@@ -58,10 +57,11 @@ from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_bias_impl import (
     fc1_bias_backward,
     fc2_bias_backward,
 )
-from primus_turbo.triton.moe.mega_post_expert_norm_kernel import (
-    mega_post_norm_bwd_kernel,
-    mega_post_norm_fwd_kernel,
+from primus_turbo.pytorch.kernels.fused_mega_moe.mega_moe_post_norm_impl import (
+    norm_launch,
+    post_norm_backward_rows,
 )
+from primus_turbo.triton.moe.mega_post_expert_norm_kernel import mega_post_norm_fwd_kernel
 
 # the tiles take K in whole k-tiles of 128, or of 64 when 128 does not divide it, at least two
 _MIN_TILE_K = 64
@@ -184,17 +184,6 @@ def stage1_backward(grad_l1, saved_x, w1, handle, topk_idx, grad_gate, dw1_out=N
     return dx, grad_topk_weights, None if dw1_out is not None else dW1.to(w1.dtype)
 
 
-# backward launch: rows per tile capped so a tile stays near 4096 elements, programs per CU for the dw partials
-_BWD_TILE_ELEMS = 4096
-_MAX_BWD_ROWS = 4
-_BWD_PROGRAMS_PER_CU = 4
-
-
-def _norm_launch(hidden: int):
-    block = triton.next_power_of_2(hidden)
-    return block, max(1, min(_MAX_BWD_ROWS, _BWD_TILE_ELEMS // block)), max(1, min(16, block // 256))
-
-
 def stage2_post_norm_forward(
     l1_out: torch.Tensor,
     w2: torch.Tensor,
@@ -227,7 +216,7 @@ def stage2_post_norm_forward(
     out = torch.empty_like(l2)
     rstd = torch.empty(rows, dtype=torch.float32, device=l2.device)
     if rows:
-        block, _, warps = _norm_launch(hidden)
+        block, _, warps = norm_launch(hidden)
         mega_post_norm_fwd_kernel[(rows,)](
             l2,
             norm_weight.contiguous(),
@@ -274,41 +263,9 @@ def stage2_post_norm_backward(
         )
     if l2 is None:
         l2 = grouped_gemm_bf16_nt(act, w2, handle.num_tokens_per_expert_prefix)
-    rows, hidden = l2.shape
-    num_recv = token_buffer.shape[0]
-    dl2 = torch.empty_like(l2)
-    grad_gate = torch.empty(rows, dtype=torch.float32, device=l2.device)
-    n_prog = max(
-        1, min(rows, _BWD_PROGRAMS_PER_CU * torch.cuda.get_device_properties(l2.device).multi_processor_count)
+    dl2, grad_gate, d_norm_weight = post_norm_backward_rows(
+        token_buffer, l2, rstd, dispatch_weights, norm_weight, handle, need_norm_weight_grad
     )
-    dwp = None
-    if need_norm_weight_grad:
-        dwp = (torch.empty if rows else torch.zeros)((n_prog, hidden), dtype=torch.float32, device=l2.device)
-    if rows:
-        block, block_t, warps = _norm_launch(hidden)
-        mega_post_norm_bwd_kernel[(n_prog,)](
-            l2,
-            norm_weight.contiguous(),
-            dispatch_weights,
-            handle.pool_row_to_recv_token,
-            token_buffer,
-            rstd,
-            dl2,
-            grad_gate,
-            dwp if need_norm_weight_grad else rstd,
-            rows,
-            num_recv,
-            hidden,
-            triton.cdiv(triton.cdiv(rows, block_t), n_prog),
-            l2.stride(0),
-            token_buffer.stride(0),
-            dl2.stride(0),
-            BLOCK_T=block_t,
-            BLOCK_H=block,
-            HAS_DW=need_norm_weight_grad,
-            num_warps=warps,
-        )
-    d_norm_weight = dwp.sum(0).to(norm_weight.dtype) if need_norm_weight_grad else None
     prefix, counts = handle.num_tokens_per_expert_prefix, handle.num_tokens_per_expert
     grad_act = grouped_gemm_bf16_nn(dl2, w2, prefix)
     grad_l1 = swiglu_backward_flydsl_kernel(

@@ -4,7 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
-"""The bf16 Mega MoE with the post-norm stage2 on gfx1250 across every visible GPU (EP2+), against torch.
+"""The bf16 Mega MoE with the post-norm stage2 (gfx1250, gfx950) across every visible GPU (EP2+), against torch.
 
 Per routed row the experts compute ``n = RMSNorm((act @ w2^T) * (1 + w))`` and the token takes
 ``sum_k p_k * n_k`` (Muse Spark's latent MoE). The reference gathers every rank's tokens, routing and expert
@@ -31,10 +31,10 @@ from torch.testing._internal.common_utils import (
 
 import primus_turbo.pytorch  # noqa: F401
 from primus_turbo.flydsl.utils.glu_activation import GLUActivation
-from primus_turbo.pytorch.core.utils import is_gfx1250
+from primus_turbo.pytorch.core.utils import is_gfx950, is_gfx1250
 
-if not is_gfx1250():
-    pytest.skip("gfx1250 kernels", allow_module_level=True)
+if not (is_gfx1250() or is_gfx950()):
+    pytest.skip("gfx1250 / gfx950 kernels", allow_module_level=True)
 
 from primus_turbo.pytorch.ops.moe.fused_mega_moe import (  # noqa: E402
     fused_mega_moe_stage1,
@@ -186,7 +186,9 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
     @skip_if_lt_x_gpu(2)
     @parametrize("fold", [False, True])
     def test_fp32_wgrad_accum(self, fold):
-        # dW1 / dW2 added into fp32 main_grad (Megatron's fused wgrad accumulation)
+        # dW1 / dW2 added into fp32 main_grad (Megatron's fused wgrad accumulation); gfx1250 only
+        if not is_gfx1250():
+            self.skipTest("the fp32 wgrad accumulation is gfx1250 only")
         self._run(1024, 4096, 4096, 16, 8, calls=1, fp32_accum=True, fold=fold)
 
     @skip_if_lt_x_gpu(2)

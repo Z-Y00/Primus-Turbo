@@ -106,7 +106,7 @@ _GFX1250_ENABLED_TESTS = (
     # The same across every visible GPU (EP2+).
     "tests/pytorch/ops/test_mega_mxfp8_gfx1250_ep.py",
     # bf16 MegaMoE with the post-norm stage2 (fused_mega_moe_stage2(post_norm_weight=...)), EP2+.
-    "tests/pytorch/ops/test_mega_bf16_gfx1250_post_norm_ep.py",
+    "tests/pytorch/ops/test_mega_bf16_post_norm_ep.py",
 )
 
 
