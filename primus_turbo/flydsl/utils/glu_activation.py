@@ -104,6 +104,10 @@ def activation_constexpr(activation: Optional[Sequence[Optional[float]]]) -> Tup
     soft = []
     for name in ("gate_soft_clamp", "up_soft_clamp"):
         bound = getattr(act, name)
-        assert bound is None or (math.isfinite(bound) and bound > 0), f"{name} must be positive, got {bound}"
-        soft.append(math.inf if bound is None else float(bound))
+        # an infinite bound is this function's own "no soft clamp" (its output can come back in)
+        if bound is None or math.isinf(bound):
+            soft.append(math.inf)
+            continue
+        assert bound > 0, f"{name} must be positive, got {bound}"
+        soft.append(float(bound))
     return (float(act.alpha), float(act.glu_offset), lo, hi, up, *soft)
