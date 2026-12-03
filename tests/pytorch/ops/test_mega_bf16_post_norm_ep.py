@@ -13,6 +13,7 @@ weight's gradient (summed over ranks, as data parallelism would). The Mega heap 
 between calls, so a missing wait reads NaN rather than a value an earlier call left.
 """
 
+import unittest
 from datetime import timedelta
 
 import pytest
@@ -183,12 +184,12 @@ class MegaMoEPostNormGfx1250EPTest(MultiProcContinuousTest):
         # different token counts per rank
         self._run(333, 4096, 4096, 8, 8, token_step=7, fold=fold)
 
+    # a skip raised inside the worker processes would count as their failure: decide in the parent
+    @unittest.skipIf(not is_gfx1250(), "the fp32 wgrad accumulation is gfx1250 only")
     @skip_if_lt_x_gpu(2)
     @parametrize("fold", [False, True])
     def test_fp32_wgrad_accum(self, fold):
         # dW1 / dW2 added into fp32 main_grad (Megatron's fused wgrad accumulation); gfx1250 only
-        if not is_gfx1250():
-            self.skipTest("the fp32 wgrad accumulation is gfx1250 only")
         self._run(1024, 4096, 4096, 16, 8, calls=1, fp32_accum=True, fold=fold)
 
     @skip_if_lt_x_gpu(2)
