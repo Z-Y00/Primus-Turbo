@@ -62,11 +62,20 @@ def _clampv(x, lo, hi):
     return x
 
 
+def _tanh(x, vtype):
+    """``tanh(x) = 1 - 2 / (exp(2 x) + 1)``: FlyDSL 0.3.4's ``math.tanh`` lowers to a libcall AMDGPU does not have.
+    Saturates to exactly +-1 where ``exp`` overflows / underflows; near 0 the cancellation costs ~1e-7 absolute,
+    far below the bf16 rounding of the activation."""
+    one = fx.arith.constant_vector(1.0, vtype)
+    e = fmath.exp(_mul_const(x, 2.0, vtype))
+    return fx.arith.subf(one, fx.arith.divf(fx.arith.constant_vector(2.0, vtype), fx.arith.addf(e, one)))
+
+
 def _soft(x, bound, vtype):
     """``bound * tanh(x / bound)``, a smooth clamp to ``[-bound, bound]``; an infinite bound is no clamp."""
     if math.isinf(bound):
         return x
-    return _mul_const(fmath.tanh(_mul_const(x, 1.0 / bound, vtype)), bound, vtype)
+    return _mul_const(_tanh(_mul_const(x, 1.0 / bound, vtype), vtype), bound, vtype)
 
 
 def _soft_slope(soft_x, bound, vtype):
