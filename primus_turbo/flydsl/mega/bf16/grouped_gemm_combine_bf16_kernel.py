@@ -550,6 +550,15 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
     num_experts = int(symm.num_experts)
     assert num_topk >= 1 and num_experts > 0, "topk reduce needs num_topk>=1 and num_experts>0"
     assert topk_indices.dtype == torch.int64, "the reduce reads topk_indices as i64"
+    num_tokens = topk_indices.numel() // num_topk
+    max_tokens = int(symm.num_max_tokens_per_rank)
+    assert topk_indices.numel() == num_tokens * num_topk <= max_tokens * num_topk
+    # the reduce walks num_max_tokens_per_rank tokens: the rows past this call's read as unrouted (-1), which a
+    # rank with fewer tokens than the heap's (aligned) capacity has
+    if num_tokens < max_tokens:
+        topk_padded = torch.full((max_tokens * num_topk,), -1, dtype=torch.int64, device=x.device)
+        topk_padded[: topk_indices.numel()] = topk_indices.view(-1)
+        topk_indices = topk_padded
     has_bias = bias is not None
     if has_bias:
         assert bias.dtype == torch.bfloat16 and tuple(bias.shape) == (G, out_features), (
@@ -638,6 +647,7 @@ def grouped_gemm_combine_bf16_flydsl_kernel(
         has_post_norm=has_post_norm,
         post_norm_eps=float(post_norm_eps) if has_post_norm else 0.0,
     )
+    output = output[:num_tokens]
     if has_post_norm:
         return output, l2, rstd[:rows]
-    return output, grad_topk_weights
+    return output, None if grad_topk_weights is None else grad_topk_weights[: num_tokens * num_topk]
