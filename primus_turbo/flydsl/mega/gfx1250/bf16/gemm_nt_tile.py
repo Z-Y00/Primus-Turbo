@@ -183,12 +183,22 @@ def nt_gemm_tile(
     c_add_batch: int = 8,
     b_mcast_mask=None,
     mc_early: bool = True,
+    issue_only: bool = False,
+    k0_issued: bool = False,
+    c_stage_off: int = 0,
+    epilogue_hook=None,
 ):
     """One ``tile_m x tile_n`` block; must be called by all ``m_warp * n_warp`` waves.
 
     ``b_mcast_mask`` (workgroup-uniform i32, launch in a workgroup cluster) multicasts the B loads to the cluster
     peers it names: every named peer issues the same loads with the same mask (0: plain loads); ``mc_early`` is
     their early-timeout bit.
+
+    Cross-tile prefetch (a persistent caller): ``issue_only`` issues this tile's k-tile 0 into buffer 0 and returns;
+    a later call with ``k0_issued`` runs the tile without issuing it again. ``c_stage_off`` places the epilogue's C
+    staging in the arena (``PITCH``: buffer 1, which holds the last k-tile when the k-tile count is even, so a
+    workgroup barrier goes first), and ``epilogue_hook`` (called by every wave once the main loop is done and
+    buffer 0 is free) is where the caller issues the next tile's k-tile 0.
 
     ``base_ptr`` is the LDS arena (``tile_geometry(...)[3]`` bytes). A is ``gA_base`` (Int8
     iterator) with row stride ``lda`` elements: rows ``a_row0 ..`` when dense, rows
@@ -415,6 +425,10 @@ def nt_gemm_tile(
                     atom_b, gt_b, _lv(fx.add_offset(pa, B_DELTA), (tile_n, KB), (LDS_ROW, 1)), imm_offset=koff
                 )
 
+    if const_expr(issue_only):
+        issue(0, 0, prologue=True)
+        return
+
     wmb = wave_m * warp_tile_m
     wnb = wave_n * warp_tile_n
     lds_load_b128, _ = _make_lds_copy_ops(128)
@@ -546,7 +560,8 @@ def nt_gemm_tile(
         rocdl.sched_barrier(0)
         rocdl.s_barrier_wait(_WG_BARRIER)
 
-    issue(0, 0, prologue=True)
+    if const_expr(not k0_issued):
+        issue(0, 0, prologue=True)
     if const_expr(gather):
         _rocdl.s_wait_asynccnt(0)
     _pipeline_fence(outstanding=0)
@@ -559,19 +574,25 @@ def nt_gemm_tile(
     # ---- epilogue: accumulators -> LDS (row-major tile) -> 16 B buffer stores ----
     accs = [c_frags[idx].load() for idx in range_constexpr(n_acc)]
     _pipeline_fence(outstanding=0)
+    if const_expr(c_stage_off):
+        # the staging overlaps the last k-tile's buffer: every wave's fragment reads of it are done first
+        assert c_stage_off + tile_m * tile_n * EB <= _arena, "the C staging leaves the arena"
+        _workgroup_barrier()
+    if const_expr(epilogue_hook is not None):
+        epilogue_hook()
     for wm in range_constexpr(wmma_m_rep):
         row_rel = wmb + wm * WMMA_M + lane16
         for wn in range_constexpr(wmma_n_rep):
             col_rel = wnb + wn * WMMA_N + kgrp * 8
             h = accs[wm * wmma_n_rep + wn].to(fx.BFloat16)
-            fx.ptr_store(h.bitcast(fx.Int8), base_ptr + (row_rel * tile_n + col_rel) * EB)
+            fx.ptr_store(h.bitcast(fx.Int8), base_ptr + (c_stage_off + (row_rel * tile_n + col_rel) * EB))
     _workgroup_barrier()
     if const_expr(c_add_wait is not None):
         c_add_wait()
     chunks_per_row = tile_n * EB // 16
     c_res = create_buffer_resource_from_addr(c_addr, num_records_bytes=m_ext * fx.Int32(ldc * EB))
     dropped = m_ext * fx.Int32(ldc // 2)  # first word past num_records: the store is dropped
-    lds_c = fx.Int32(_bidx(base_ptr))
+    lds_c = fx.Int32(_bidx(base_ptr)) + fx.Int32(c_stage_off)
     add_res = [
         create_buffer_resource_from_addr(addr, num_records_bytes=c_add_rows * fx.Int32(ldc * EB))
         for addr in c_add_addrs
@@ -638,8 +659,13 @@ def _launch_mega_nt(
     persist: Constexpr[int] = 0,
     mc_m: Constexpr[int] = 1,
     mc_early: Constexpr[int] = 1,
+    prefetch: Constexpr[int] = 0,
+    xcd_band: Constexpr[int] = 0,
 ):
     block = m_warp * n_warp * WAVE
+    PITCH = tile_geometry(tile_m, tile_n, tile_k, bool(b_nn))[2]
+    if prefetch and not persist:
+        raise ValueError("prefetch takes the persistent walk")
     arena_bytes = tile_geometry(tile_m, tile_n, tile_k, bool(b_nn))[3]
     if arena_bytes > GFX1250_LDS_BYTES:
         raise ValueError(f"LDS arena {arena_bytes} B exceeds {GFX1250_LDS_BYTES} B")
@@ -678,9 +704,13 @@ def _launch_mega_nt(
             pid = fx.Int32(fx.block_idx.x)
             lx = pid % fx.Int32(mc_m)
             m_c = (real_tiles + fx.Int32(mc_m - 1)) // fx.Int32(mc_m)
-            ctile = pid // fx.Int32(mc_m)
-            while ctile < m_c * fx.Int32(N_BLOCKS_N):
-                mp, bn = _mega_tile_coords(ctile, m_c, N_BLOCKS_N, group_m // mc_m)
+            total_c = m_c * fx.Int32(N_BLOCKS_N)
+
+            def _ctile(ct):
+                # (pool block, N block, live, B multicast mask) of this peer in cluster tile ct
+                mp, bn = _mega_tile_coords(
+                    _xcd_band(ct, total_c, xcd_band // mc_m), m_c, N_BLOCKS_N, group_m // mc_m
+                )
                 bm0 = mp * fx.Int32(mc_m)
                 bm = bm0 + lx
                 live = bm < real_tiles
@@ -689,25 +719,69 @@ def _launch_mega_nt(
                 for j in range_constexpr(1, mc_m):
                     share = share & (_i32_table(arg_tile_to_expert)[bm0 + fx.Int32(j)] == expert0)
                 mask = rocdl.readfirstlane(T.i32, share.select(fx.Int32((1 << mc_m) - 1), fx.Int32(0)))
+                return live.select(bm, fx.Int32(0)), bn, live, mask
+
+            def _k0(ct_live, bm, bn, live, mask):
+                # every peer is past its main loop (its buffer 0 free) before a multicast k-tile 0 lands in it
                 _cluster.cluster_barrier()
+                # a dead next tile (past the walk) issues plain zero-extent loads
+                mask = rocdl.readfirstlane(T.i32, ct_live.select(mask, fx.Int32(0)))
                 mega_nt_tile_at(
-                    live.select(bm, fx.Int32(0)), bn, live, *tail, b_mcast_mask=mask, mc_early=mc_early
+                    bm, bn, live & ct_live, *tail, b_mcast_mask=mask, mc_early=mc_early, issue_only=True
                 )
+
+            ctile = pid // fx.Int32(mc_m)
+            if const_expr(prefetch):
+                first = (ctile < total_c).select(ctile, fx.Int32(0))
+                _k0(ctile < total_c, *_ctile(first))
+            while ctile < total_c:
+                bm, bn, live, mask = _ctile(ctile)
+                _cluster.cluster_barrier()
+                if const_expr(prefetch):
+                    nxt = ctile + fx.Int32(persist // mc_m)
+                    nxt_live = nxt < total_c
+                    next_k0 = functools.partial(_k0, nxt_live, *_ctile(nxt_live.select(nxt, ctile)))
+                    mega_nt_tile_at(
+                        bm, bn, live, *tail, b_mcast_mask=mask, mc_early=mc_early,
+                        k0_issued=True, c_stage_off=PITCH, epilogue_hook=next_k0,
+                    )  # fmt: skip
+                else:
+                    mega_nt_tile_at(bm, bn, live, *tail, b_mcast_mask=mask, mc_early=mc_early)
                 fx.gpu.barrier()
                 ctile = ctile + fx.Int32(persist // mc_m)
         elif const_expr(persist):
             # `persist` workgroups walk the live tiles in Mega's order, pid, pid + persist, ...; the LDS arena
             # (the epilogue stages C in it) is free again only once every wave has stored the previous tile
             tile = fx.Int32(fx.block_idx.x)
+            if const_expr(prefetch):
+                # the first tile's k-tile 0; each tile's epilogue then issues the next one's (clamped past the
+                # last tile to a dead tile, whose loads have no extent)
+                first = (tile < total).select(tile, fx.Int32(0))
+                bm, bn = _mega_tile_coords(_xcd_band(first, total, xcd_band), real_tiles, N_BLOCKS_N, group_m)
+                mega_nt_tile_at(bm, bn, tile < total, *tail, issue_only=True)
             while tile < total:
-                bm, bn = _mega_tile_coords(tile, real_tiles, N_BLOCKS_N, group_m)
-                mega_nt_tile_at(bm, bn, tile < total, *tail)
+                bm, bn = _mega_tile_coords(_xcd_band(tile, total, xcd_band), real_tiles, N_BLOCKS_N, group_m)
+                if const_expr(prefetch):
+                    nxt = tile + fx.Int32(persist)
+                    nxt_live = nxt < total
+                    nbm, nbn = _mega_tile_coords(
+                        _xcd_band(nxt_live.select(nxt, tile), total, xcd_band),
+                        real_tiles,
+                        N_BLOCKS_N,
+                        group_m,
+                    )
+                    next_k0 = functools.partial(mega_nt_tile_at, nbm, nbn, nxt_live, *tail, issue_only=True)
+                    mega_nt_tile_at(
+                        bm, bn, tile < total, *tail, k0_issued=True, c_stage_off=PITCH, epilogue_hook=next_k0
+                    )
+                else:
+                    mega_nt_tile_at(bm, bn, tile < total, *tail)
                 fx.gpu.barrier()
                 tile = tile + fx.Int32(persist)
         else:
             pid = fx.Int32(fx.block_idx.x)
             live = pid < total
-            bm, bn = _mega_tile_coords(pid, real_tiles, N_BLOCKS_N, group_m)
+            bm, bn = _mega_tile_coords(_xcd_band(pid, total, xcd_band), real_tiles, N_BLOCKS_N, group_m)
             mega_nt_tile_at(live.select(bm, fx.Int32(0)), live.select(bn, fx.Int32(0)), live, *tail)
 
     kernel_mega_nt(
@@ -719,6 +793,19 @@ def _launch_mega_nt(
         stream=stream,
         cluster=((mc_m, 1, 1) if mc_m > 1 else None),
     )  # fmt: skip
+
+
+def _xcd_band(pid, total, band: int, num_xcd: int = 8):
+    """The grouped kernel's ``_xcd_band_remap`` over a run-time tile count: workgroup ids go to the XCDs round
+    robin, so the ids of one XCD take ``band`` consecutive tiles of every ``band * num_xcd`` (their L2 serves the
+    shared A / B rows); the tail past the last whole span keeps its order."""
+    if not band:
+        return pid
+    span = fx.Int32(band * num_xcd)
+    n_full = total // span * span
+    r = pid % span
+    remapped = pid // span * span + r % fx.Int32(num_xcd) * fx.Int32(band) + r // fx.Int32(num_xcd)
+    return (pid < n_full).select(remapped, pid)
 
 
 def _mega_tile_coords(pid, m_tiles, n_blocks_n, group_m):
@@ -760,6 +847,7 @@ def mega_nt_tile_at(
     b_nn,
     b_mcast_mask=None,
     mc_early=True,
+    **tile_kw,
 ):
     """Pool block ``block_m``, N block ``block_n`` through :func:`nt_gemm_tile`; ``live`` False makes it the dead
     tile."""
@@ -799,6 +887,7 @@ def mega_nt_tile_at(
         i32_n=i32_n,
         b_mcast_mask=b_mcast_mask,
         mc_early=mc_early,
+        **tile_kw,
     )
 
 
@@ -827,6 +916,8 @@ def mega_grouped_gemm_nt_gfx1250(
     persist: int = 0,
     mc_m: int = 1,
     mc_early: int = 1,
+    prefetch: int = 0,
+    xcd_band: int = 0,
 ) -> torch.Tensor:
     """``out[p] = a[row_idx[p]] @ b[e(p)].T`` per pool row ``p`` (``a[p]`` when ``row_idx`` is None);
     ``persist`` > 0: that many workgroups walk the live tiles instead of one workgroup per tile; ``mc_m`` > 1 (with
@@ -851,6 +942,9 @@ def mega_grouped_gemm_nt_gfx1250(
     assert K % tile_k == 0 and K // tile_k >= NUM_BUFFERS, "K must be a whole number of >= 2 k-tiles"
     assert a.is_contiguous() and b.is_contiguous() and out.is_contiguous()
     gather = row_idx is not None
+    assert not prefetch or (K // (tile_k or (128 if K % 128 == 0 else 64))) % 2 == 0, (
+        "prefetch stages C in buffer 1: an even k-tile count"
+    )
     if not idx_bits:
         idx_bits = 16 if a.shape[0] < 0xFFFF else 32
     if gather:
@@ -888,6 +982,8 @@ def mega_grouped_gemm_nt_gfx1250(
         persist,
         mc_m,
         mc_early,
+        prefetch,
+        xcd_band,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)
