@@ -60,6 +60,7 @@ from flydsl._mlir.dialects import rocdl as _rocdl
 from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.arith import _to_raw as _raw
+from flydsl.expr.rocdl import cluster as _cluster
 from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.typing import Constexpr, T
 from flydsl.expr.typing import Vector as Vec
@@ -180,8 +181,14 @@ def nt_gemm_tile(
     c_add_cache_modifier: int = 0,
     c_add_wait=None,
     c_add_batch: int = 8,
+    b_mcast_mask=None,
+    mc_early: bool = True,
 ):
     """One ``tile_m x tile_n`` block; must be called by all ``m_warp * n_warp`` waves.
+
+    ``b_mcast_mask`` (workgroup-uniform i32, launch in a workgroup cluster) multicasts the B loads to the cluster
+    peers it names: every named peer issues the same loads with the same mask (0: plain loads); ``mc_early`` is
+    their early-timeout bit.
 
     ``base_ptr`` is the LDS arena (``tile_geometry(...)[3]`` bytes). A is ``gA_base`` (Int8
     iterator) with row stride ``lda`` elements: rows ``a_row0 ..`` when dense, rows
@@ -271,8 +278,8 @@ def nt_gemm_tile(
         )
         rocdl.sched_barrier(0)
 
-    def _tdm(gt, outer, stride):
-        return fx.rocdl.make_tdm_atom(
+    def _tdm(gt, outer, stride, mask=None):
+        atom = fx.rocdl.make_tdm_atom(
             gt,
             [outer, None],
             strides=[stride, None],
@@ -280,8 +287,9 @@ def nt_gemm_tile(
             pad_interval=KB,
             pad_amount=LDS_PAD,
             cache_modifier=0,
-            early_timeout=True,
+            early_timeout=True if mask is None else bool(mc_early),
         )
+        return atom if mask is None else fx.atom_set_value(atom, "workgroup_mask", mask)
 
     if const_expr(b_nn):
         # N is B's dim 1 here, and a dim-1 extent clamps a load's data but not its address: a
@@ -292,7 +300,7 @@ def nt_gemm_tile(
         b_rows_ext = live.select(fx.Int32(tile_k), zero32)
     else:
         gt_b = _gv(gB_base, b_slab + fx.Int64(blk_n) * ldb_b, (tile_n, KB), (KB, 1))
-        atom_b = _tdm(gt_b, n_ext, ldb_b)
+        atom_b = _tdm(gt_b, n_ext, ldb_b, b_mcast_mask)
     if const_expr(gather):
         # lane tid copies chunk tid % CH of row tid // CH, and RPI rows further per instruction
         CH = KB // 16
@@ -395,8 +403,10 @@ def nt_gemm_tile(
                     pad_interval=tile_n * EB,
                     pad_amount=LDS_B_ROW - tile_n * EB,
                     cache_modifier=0,
-                    early_timeout=True,
+                    early_timeout=True if b_mcast_mask is None else bool(mc_early),
                 )
+                if const_expr(b_mcast_mask is not None):
+                    atom_bk = fx.atom_set_value(atom_bk, "workgroup_mask", b_mcast_mask)
                 fx.copy(
                     atom_bk, gt_bk, _lv(fx.add_offset(pa, B_DELTA), (tile_k, tile_n * EB), (LDS_B_ROW, 1))
                 )
@@ -625,11 +635,16 @@ def _launch_mega_nt(
     gather: Constexpr[int],
     idx_bits: Constexpr[int],
     b_nn: Constexpr[int],
+    persist: Constexpr[int] = 0,
+    mc_m: Constexpr[int] = 1,
+    mc_early: Constexpr[int] = 1,
 ):
     block = m_warp * n_warp * WAVE
     arena_bytes = tile_geometry(tile_m, tile_n, tile_k, bool(b_nn))[3]
     if arena_bytes > GFX1250_LDS_BYTES:
         raise ValueError(f"LDS arena {arena_bytes} B exceeds {GFX1250_LDS_BYTES} B")
+    if mc_m > 1 and (mc_m not in (2, 4) or not persist or persist % mc_m or group_m % mc_m):
+        raise ValueError(f"mc_m={mc_m} needs mc_m 2 or 4 dividing persist={persist} and group_m={group_m}")
 
     @flyc.kernel(name="kernel_mega_nt", known_block_size=[block, 1, 1])
     def kernel_mega_nt(
@@ -646,62 +661,145 @@ def _launch_mega_nt(
         arena = fx.SharedAllocator(static=False)
         arena.allocate(arena_bytes)
         base_ptr = arena.base_ptr
-
-        # Mega's tile order: GROUP_M super-tiles over the pool blocks that are live this call
-        pid = fx.Int32(fx.block_idx.x)
         real_tiles = rocdl.readfirstlane(T.i32, _i32_table(arg_num_tile_blocks)[fx.Int32(0)])
-        live = pid < real_tiles * fx.Int32(N_BLOCKS_N)
-        num_pid_in_group = fx.Int32(group_m * N_BLOCKS_N)
-        first_pid_m = (pid // num_pid_in_group) * fx.Int32(group_m)
-        remaining_m = real_tiles - first_pid_m
-        group_size_m = (remaining_m < fx.Int32(group_m)).select(remaining_m, fx.Int32(group_m))
-        group_size_m = (group_size_m > fx.Int32(0)).select(group_size_m, fx.Int32(1))
-        pid_in_group = pid % num_pid_in_group
-        block_m = live.select(first_pid_m + pid_in_group % group_size_m, fx.Int32(0))
-        block_n = live.select(pid_in_group // group_size_m, fx.Int32(0))
-        block_m = rocdl.readfirstlane(T.i32, block_m)
-        block_n = rocdl.readfirstlane(T.i32, block_n)
-        expert = rocdl.readfirstlane(T.i32, _i32_table(arg_tile_to_expert)[block_m])
-
-        blk_n = block_n * fx.Int32(tile_n)
-        m_row = block_m * fx.Int32(tile_m)
+        total = real_tiles * fx.Int32(N_BLOCKS_N)
         gA = fx.recast_iter(fx.Int8, arg_a)
         gB = fx.recast_iter(fx.Int8, arg_b)
-        c_addr = fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, arg_c))) + (
-            fx.Int64(m_row) * fx.Int64(LDC) + fx.Int64(blk_n)
-        ) * fx.Int64(EB)
-        nt_gemm_tile(
-            base_ptr,
-            gA_base=gA,
-            lda=LDA,
-            a_row0=m_row,
-            a_rows=i32_a_rows,
-            row_idx_table=_i32_table(arg_row_idx),
-            row_idx_base=m_row,
-            gB_base=gB,
-            ldb=LDB,
-            b_slab=fx.Int64(expert) * fx.Int64(B_GRP_ELEMS * EB),
-            blk_n=blk_n,
-            c_addr=c_addr,
-            ldc=LDC,
-            m_rows=fx.Int32(tile_m),
-            n_valid=i32_n - blk_n,
-            i32_k=i32_k,
-            live=live,
-            tile_m=tile_m,
-            tile_n=tile_n,
-            tile_k=tile_k,
-            m_warp=m_warp,
-            n_warp=n_warp,
-            gather=bool(gather),
-            idx_bits=idx_bits,
-            b_nn=bool(b_nn),
-            i32_n=i32_n,
-        )
+        c_base = fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, arg_c)))
+
+        tail = (
+            base_ptr, real_tiles, gA, gB, c_base, arg_row_idx, arg_tile_to_expert, i32_k, i32_n, i32_a_rows,
+            LDA, LDB, LDC, B_GRP_ELEMS, tile_m, tile_n, tile_k, m_warp, n_warp, gather, idx_bits, b_nn,
+        )  # fmt: skip
+        if const_expr(mc_m > 1):
+            # Clusters of mc_m workgroups walk cluster tiles (mc_m consecutive pool blocks, one N block); the peers
+            # take its pool blocks and share B when all of them are live blocks of one expert. Every peer of a
+            # cluster runs the same trip count, dead peers included, so the cluster barriers pair.
+            pid = fx.Int32(fx.block_idx.x)
+            lx = pid % fx.Int32(mc_m)
+            m_c = (real_tiles + fx.Int32(mc_m - 1)) // fx.Int32(mc_m)
+            ctile = pid // fx.Int32(mc_m)
+            while ctile < m_c * fx.Int32(N_BLOCKS_N):
+                mp, bn = _mega_tile_coords(ctile, m_c, N_BLOCKS_N, group_m // mc_m)
+                bm0 = mp * fx.Int32(mc_m)
+                bm = bm0 + lx
+                live = bm < real_tiles
+                expert0 = _i32_table(arg_tile_to_expert)[bm0]
+                share = bm0 + fx.Int32(mc_m - 1) < real_tiles
+                for j in range_constexpr(1, mc_m):
+                    share = share & (_i32_table(arg_tile_to_expert)[bm0 + fx.Int32(j)] == expert0)
+                mask = rocdl.readfirstlane(T.i32, share.select(fx.Int32((1 << mc_m) - 1), fx.Int32(0)))
+                _cluster.cluster_barrier()
+                mega_nt_tile_at(
+                    live.select(bm, fx.Int32(0)), bn, live, *tail, b_mcast_mask=mask, mc_early=mc_early
+                )
+                fx.gpu.barrier()
+                ctile = ctile + fx.Int32(persist // mc_m)
+        elif const_expr(persist):
+            # `persist` workgroups walk the live tiles in Mega's order, pid, pid + persist, ...; the LDS arena
+            # (the epilogue stages C in it) is free again only once every wave has stored the previous tile
+            tile = fx.Int32(fx.block_idx.x)
+            while tile < total:
+                bm, bn = _mega_tile_coords(tile, real_tiles, N_BLOCKS_N, group_m)
+                mega_nt_tile_at(bm, bn, tile < total, *tail)
+                fx.gpu.barrier()
+                tile = tile + fx.Int32(persist)
+        else:
+            pid = fx.Int32(fx.block_idx.x)
+            live = pid < total
+            bm, bn = _mega_tile_coords(pid, real_tiles, N_BLOCKS_N, group_m)
+            mega_nt_tile_at(live.select(bm, fx.Int32(0)), live.select(bn, fx.Int32(0)), live, *tail)
 
     kernel_mega_nt(
-        arg_c, arg_a, arg_b, arg_row_idx, arg_tile_to_expert, arg_num_tile_blocks, i32_k, i32_n, i32_a_rows
-    ).launch(grid=(MAX_TILES * N_BLOCKS_N, 1, 1), block=(block, 1, 1), stream=stream)
+        arg_c, arg_a, arg_b, arg_row_idx, arg_tile_to_expert, arg_num_tile_blocks, i32_k, i32_n, i32_a_rows,
+        value_attrs=({"rocdl.cluster_dims": f"{mc_m},1,1"} if mc_m > 1 else None),
+    ).launch(
+        grid=(persist or MAX_TILES * N_BLOCKS_N, 1, 1),
+        block=(block, 1, 1),
+        stream=stream,
+        cluster=((mc_m, 1, 1) if mc_m > 1 else None),
+    )  # fmt: skip
+
+
+def _mega_tile_coords(pid, m_tiles, n_blocks_n, group_m):
+    """(block_m, block_n) of tile ``pid`` in Mega's order: GROUP_M super-tiles over ``m_tiles`` live pool blocks."""
+    num_pid_in_group = fx.Int32(group_m * n_blocks_n)
+    first_pid_m = (pid // num_pid_in_group) * fx.Int32(group_m)
+    remaining_m = m_tiles - first_pid_m
+    group_size_m = (remaining_m < fx.Int32(group_m)).select(remaining_m, fx.Int32(group_m))
+    group_size_m = (group_size_m > fx.Int32(0)).select(group_size_m, fx.Int32(1))
+    pid_in_group = pid % num_pid_in_group
+    return first_pid_m + pid_in_group % group_size_m, pid_in_group // group_size_m
+
+
+def mega_nt_tile_at(
+    block_m,
+    block_n,
+    live,
+    base_ptr,
+    real_tiles,
+    gA,
+    gB,
+    c_base,
+    arg_row_idx,
+    arg_tile_to_expert,
+    i32_k,
+    i32_n,
+    i32_a_rows,
+    LDA,
+    LDB,
+    LDC,
+    B_GRP_ELEMS,
+    tile_m,
+    tile_n,
+    tile_k,
+    m_warp,
+    n_warp,
+    gather,
+    idx_bits,
+    b_nn,
+    b_mcast_mask=None,
+    mc_early=True,
+):
+    """Pool block ``block_m``, N block ``block_n`` through :func:`nt_gemm_tile`; ``live`` False makes it the dead
+    tile."""
+    block_m = rocdl.readfirstlane(T.i32, block_m)
+    block_n = rocdl.readfirstlane(T.i32, block_n)
+    expert = rocdl.readfirstlane(T.i32, _i32_table(arg_tile_to_expert)[block_m])
+
+    blk_n = block_n * fx.Int32(tile_n)
+    m_row = block_m * fx.Int32(tile_m)
+    c_addr = c_base + (fx.Int64(m_row) * fx.Int64(LDC) + fx.Int64(blk_n)) * fx.Int64(EB)
+    nt_gemm_tile(
+        base_ptr,
+        gA_base=gA,
+        lda=LDA,
+        a_row0=m_row,
+        a_rows=i32_a_rows,
+        row_idx_table=_i32_table(arg_row_idx),
+        row_idx_base=m_row,
+        gB_base=gB,
+        ldb=LDB,
+        b_slab=fx.Int64(expert) * fx.Int64(B_GRP_ELEMS * EB),
+        blk_n=blk_n,
+        c_addr=c_addr,
+        ldc=LDC,
+        m_rows=fx.Int32(tile_m),
+        n_valid=i32_n - blk_n,
+        i32_k=i32_k,
+        live=live,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        tile_k=tile_k,
+        m_warp=m_warp,
+        n_warp=n_warp,
+        gather=bool(gather),
+        idx_bits=idx_bits,
+        b_nn=bool(b_nn),
+        i32_n=i32_n,
+        b_mcast_mask=b_mcast_mask,
+        mc_early=mc_early,
+    )
 
 
 _launch_mega_nt.compile_hints["llvm_options"] = {"amdgpu-expert-scheduling-mode": True}
@@ -726,8 +824,14 @@ def mega_grouped_gemm_nt_gfx1250(
     group_m: int = 16,
     idx_bits: int = 0,
     b_nn: bool = False,
+    persist: int = 0,
+    mc_m: int = 1,
+    mc_early: int = 1,
 ) -> torch.Tensor:
     """``out[p] = a[row_idx[p]] @ b[e(p)].T`` per pool row ``p`` (``a[p]`` when ``row_idx`` is None);
+    ``persist`` > 0: that many workgroups walk the live tiles instead of one workgroup per tile; ``mc_m`` > 1 (with
+    ``persist``): clusters of ``mc_m`` workgroups on consecutive pool blocks multicast B when the blocks are one
+    expert's.
     ``b`` is ``[G, N, K]``, or ``[G, K, N]`` with ``b_nn`` (``out[p] = a[...] @ b[e(p)]``).
 
     ``out`` is the pool, ``[num_pool_rows, N]`` with ``num_pool_rows`` a multiple of ``tile_m``;
@@ -781,6 +885,9 @@ def mega_grouped_gemm_nt_gfx1250(
         int(gather),
         idx_bits,
         int(b_nn),
+        persist,
+        mc_m,
+        mc_early,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)

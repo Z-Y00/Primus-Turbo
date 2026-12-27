@@ -210,6 +210,17 @@ MoEModelConfigs = {
     #
     # Its experts use `hidden_act: swigluoai` (GLUActivation.swigluoai() in MegaMoE), not SiLU.
     # seqlen is the training sequence length, not max_position_embeddings (1M).
+    # Muse Spark's routed experts run in the latent dim (moe_latent_size 4096 of hidden 8192), expert FFN 4096
+    "Muse-Spark-Latent-MoE": {
+        "n_routed_experts": 256,
+        "moe_intermediate_size": 4096,
+        "hidden_size": 4096,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "seqlen": 4096,
+        "num_topk": 8,
+    },
     "MiniMax-M3": {
         "n_routed_experts": 128,
         "moe_intermediate_size": 3072,

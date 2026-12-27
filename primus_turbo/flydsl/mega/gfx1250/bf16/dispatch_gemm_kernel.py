@@ -31,6 +31,8 @@ role out: the comm workgroups and one workgroup that waits for every sender.
 
 from __future__ import annotations
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
@@ -82,6 +84,8 @@ from primus_turbo.flydsl.mega.gfx1250.symm_buffer import (
 from primus_turbo.flydsl.utils.buffer_ops import create_buffer_resource_from_addr
 
 _DISPATCH_TDM = envs.PRIMUS_TURBO_MEGA_DISPATCH_TDM
+# the fused dispatch + GEMM's GEMM role as persistent workgroups taking tiles from a counter
+_PERSIST = envs.PRIMUS_TURBO_MEGA_GEMM_PERSIST
 
 
 def _addr(p):
@@ -114,6 +118,7 @@ def _launch_dispatch_gemm_nt(
     arg_norm_grad_gate: fx.Pointer,
     arg_norm_dw_partial: fx.Pointer,
     arg_norm_block_ready: fx.Pointer,
+    arg_tile_counter: fx.Pointer,
     sym_buffer,
     stream: fx.Stream,
     grid_size: fx.Int32,
@@ -144,6 +149,7 @@ def _launch_dispatch_gemm_nt(
     POST_NORM: Constexpr[bool] = False,
     HAS_DW: Constexpr[bool] = False,
     DISPATCH_TDM: Constexpr[bool] = False,
+    PERSIST: Constexpr[bool] = False,
 ):
     block = m_warp * n_warp * WAVE
     if MX and not DISPATCH_ONLY:
@@ -155,6 +161,10 @@ def _launch_dispatch_gemm_nt(
     if arena_bytes > GFX1250_LDS_BYTES:
         raise ValueError(f"LDS arena {arena_bytes} B exceeds {GFX1250_LDS_BYTES} B")
     num_experts_per_rank = NUM_EXPERTS // NUM_RANKS
+    # PERSIST: the i32 word past the arena where thread 0 hands its workgroup the next tile
+    SLOT_WORD = arena_bytes // 4
+    if PERSIST and (DISPATCH_ONLY or POST_NORM):
+        raise ValueError("PERSIST takes a GEMM role whose tiles wait on nothing but the dispatch flags")
     if POST_NORM and (DISPATCH_ONLY or MX or not B_NN):
         raise ValueError("the post norm's backward rides the bf16 NN dgrad launch")
     if DISPATCH_ONLY and num_experts_per_rank > block:
@@ -163,7 +173,9 @@ def _launch_dispatch_gemm_nt(
         )
 
     @flyc.kernel(name="mega_gfx1250_dispatch_epoch_bump", known_block_size=[64, 1, 1])
-    def epoch_bump(arg_parity: fx.Pointer, arg_expected: fx.Pointer, arg_epoch: fx.Pointer):
+    def epoch_bump(
+        arg_parity: fx.Pointer, arg_expected: fx.Pointer, arg_epoch: fx.Pointer, arg_tile_counter: fx.Pointer
+    ):
         """Flip the parity, raise the new bank's expected flag value by one per sender rank, and copy both into
         every workgroup's epoch slot."""
         tid = fx.Int32(fx.thread_idx.x)
@@ -175,6 +187,9 @@ def _launch_dispatch_gemm_nt(
         if tid == fx.Int32(0):
             st(parity_addr, fx.Int32(0), new_parity)
             st(expected_addr, bank, new_expected)
+            st(
+                _addr(arg_tile_counter), fx.Int32(0), fx.Int32(0)
+            )  # PERSIST: the launch's GEMM tiles start at 0
         slot = tid
         while slot < fx.Int32(EPOCH_SLOTS):
             st(_addr(arg_epoch), slot * fx.Int32(EPOCH_SLOT_WORDS), new_parity)
@@ -207,6 +222,7 @@ def _launch_dispatch_gemm_nt(
         arg_norm_grad_gate: fx.Pointer,
         arg_norm_dw_partial: fx.Pointer,
         arg_norm_block_ready: fx.Pointer,
+        arg_tile_counter: fx.Pointer,
         sym_buffer,
     ):
         if const_expr(wmma_b2b):
@@ -235,7 +251,7 @@ def _launch_dispatch_gemm_nt(
 
         # the GEMM tile's arena; the comm workgroups' TDM row buffers when DISPATCH_TDM
         arena = fx.SharedAllocator(static=False)
-        arena.allocate(arena_bytes)
+        arena.allocate(arena_bytes + (16 if PERSIST else 0))
 
         if bid < fx.Int32(NUM_CHUNKS * NUM_RANKS):
             dispatch_bf16_tile(
@@ -280,131 +296,157 @@ def _launch_dispatch_gemm_nt(
 
         # ---- GEMM role: straight-line for every workgroup, masked by `live` ----
         real_tiles = rocdl.readfirstlane(T.i32, _i32_table(arg_num_tile_blocks)[fx.Int32(0)])
-        live = (pid >= fx.Int32(0)) & (pid < real_tiles * fx.Int32(N_BLOCKS_N))
-        pid = live.select(pid, fx.Int32(0))
-        num_pid_in_group = fx.Int32(group_m * N_BLOCKS_N)
-        first_pid_m = (pid // num_pid_in_group) * fx.Int32(group_m)
-        remaining_m = real_tiles - first_pid_m
-        group_size_m = (remaining_m < fx.Int32(group_m)).select(remaining_m, fx.Int32(group_m))
-        group_size_m = (group_size_m > fx.Int32(0)).select(group_size_m, fx.Int32(1))
-        pid_in_group = pid % num_pid_in_group
-        block_m = rocdl.readfirstlane(
-            T.i32, live.select(first_pid_m + pid_in_group % group_size_m, fx.Int32(0))
-        )
-        block_n = rocdl.readfirstlane(T.i32, live.select(pid_in_group // group_size_m, fx.Int32(0)))
-        expert = rocdl.readfirstlane(T.i32, _i32_table(arg_tile_to_expert)[block_m])
-        expert = live.select(expert, fx.Int32(0))
+        num_tiles = real_tiles * fx.Int32(N_BLOCKS_N)
 
-        # every sender has pushed this expert (and, by push order, every lower one); a masked
-        # tile waits for 0, which any flag already meets
-        if fx.Int32(tid) == fx.Int32(0):
-            spin_until_flag_reaches(
-                dispatch_flag_base,
-                parity * fx.Int32(num_pool_blocks) + expert,
-                live.select(expected, fx.Int64(0)),
-                "sys",
-                RANK,
-                "dispatch_gemm",
+        def _gemm_tile(pid, live):
+            pid = live.select(pid, fx.Int32(0))
+            num_pid_in_group = fx.Int32(group_m * N_BLOCKS_N)
+            first_pid_m = (pid // num_pid_in_group) * fx.Int32(group_m)
+            remaining_m = real_tiles - first_pid_m
+            group_size_m = (remaining_m < fx.Int32(group_m)).select(remaining_m, fx.Int32(group_m))
+            group_size_m = (group_size_m > fx.Int32(0)).select(group_size_m, fx.Int32(1))
+            pid_in_group = pid % num_pid_in_group
+            block_m = rocdl.readfirstlane(
+                T.i32, live.select(first_pid_m + pid_in_group % group_size_m, fx.Int32(0))
             )
-        fx.gpu.barrier()
+            block_n = rocdl.readfirstlane(T.i32, live.select(pid_in_group // group_size_m, fx.Int32(0)))
+            expert = rocdl.readfirstlane(T.i32, _i32_table(arg_tile_to_expert)[block_m])
+            expert = live.select(expert, fx.Int32(0))
 
-        blk_n = block_n * fx.Int32(tile_n)
-        m_row = block_m * fx.Int32(tile_m)
-        c_addr = _addr(fx.recast_iter(fx.Int8, arg_out)) + (
-            fx.Int64(m_row) * fx.Int64(N) + fx.Int64(blk_n)
-        ) * fx.Int64(EB)
-        if const_expr(POST_NORM):
-            # the norm's backward on this tile's slice of the pool block's rows (dl2, grad_gate, a dw partial),
-            # then the block's other slices, so its whole dl2 is in memory for the A operand; a masked tile takes
-            # no rows, adds nothing and waits for nothing
-            rows_per_tile = (tile_m + N_BLOCKS_N - 1) // N_BLOCKS_N
-            first = fx.Int32(rows_per_tile) * block_n
-            left = fx.Int32(tile_m) - first
-            count = (left < fx.Int32(rows_per_tile)).select(left, fx.Int32(rows_per_tile))
-            count = (count < fx.Int32(0)).select(fx.Int32(0), count)
-            count = live.select(count, fx.Int32(0))
-            # the LDS scratch of the row sums: the tile's arena, which the GEMM fills only after the wait below
-            post_norm_bwd_rows(
-                tid,
-                _addr(arena.base_ptr),
-                block,
-                m_row + first,
-                count,
-                block_m * fx.Int32(N_BLOCKS_N) + block_n,
-                _addr(arg_token_buffer),
-                int(workspace.num_max_recv_tokens),
-                create_buffer_resource_from_addr(_addr(arg_row_idx)),
-                _addr(arg_norm_l2),
-                _addr(arg_norm_dl2),
-                create_buffer_resource_from_addr(_addr(arg_norm_rstd)),
-                create_buffer_resource_from_addr(_addr(arg_norm_route_weight)),
-                create_buffer_resource_from_addr(_addr(arg_norm_weight), num_records_bytes=HIDDEN * EB),
-                _addr(arg_norm_grad_gate),
-                _addr(arg_norm_dw_partial),
-                HIDDEN,
-                HAS_DW,
-                live,
-            )
-            block_ready = _addr(arg_norm_block_ready)
-            # every wave's dl2 stores retire before the count; two rendezvous, which LLVM would fold
-            wait_mem_all()
-            fx.gpu.barrier()
-            wait_mem_all()
-            fx.gpu.barrier()
+            # every sender has pushed this expert (and, by push order, every lower one); a masked
+            # tile waits for 0, which any flag already meets
             if fx.Int32(tid) == fx.Int32(0):
-                atomic_add(block_ready, block_m, live.select(fx.Int64(1), fx.Int64(0)))
                 spin_until_flag_reaches(
-                    block_ready,
-                    block_m,
-                    live.select(fx.Int64(N_BLOCKS_N), fx.Int64(0)),
-                    "agent",
+                    dispatch_flag_base,
+                    parity * fx.Int32(num_pool_blocks) + expert,
+                    live.select(expected, fx.Int64(0)),
+                    "sys",
                     RANK,
-                    "post_norm_slices",
+                    "dispatch_gemm",
                 )
             fx.gpu.barrier()
-            # the block's dl2 came from other CUs: drop stale cache lines before the tile reads it
-            memory_fence(order="acquire", scope="agent")
-        nt_gemm_tile(
-            arena.base_ptr,
-            gA_base=fx.recast_iter(fx.Int8, arg_norm_dl2 if POST_NORM else arg_token_buffer),
-            lda=HIDDEN,
-            a_row0=m_row,
-            a_rows=fx.Int32(0) if POST_NORM else a_rows,
-            row_idx_table=_i32_table(arg_row_idx),
-            row_idx_base=m_row,
-            gB_base=fx.recast_iter(fx.Int8, arg_w),
-            ldb=N if B_NN else HIDDEN,
-            b_slab=fx.Int64(expert) * fx.Int64(N * HIDDEN * EB),
-            blk_n=blk_n,
-            c_addr=c_addr,
-            ldc=N,
-            m_rows=fx.Int32(tile_m),
-            n_valid=fx.Int32(N) - blk_n,
-            i32_k=fx.Int32(HIDDEN),
-            live=live,
-            tile_m=tile_m,
-            tile_n=tile_n,
-            tile_k=tile_k,
-            m_warp=m_warp,
-            n_warp=n_warp,
-            # with the post norm A is the pool block's dl2 rows, dense in pool order
-            gather=not POST_NORM,
-            idx_bits=idx_bits,
-            b_nn=B_NN,
-            issue_first=bool(issue_first),
-            lds_cosched=bool(lds_cosched),
-            i32_n=fx.Int32(N),
-            # a row edge sharing a line with a row the comm workgroups may still be writing is read
-            # past this CU's caches: device scope sees the landed bytes, and with peer ranks, whose
-            # comm workgroups write the neighbouring row from another GPU, system scope
-            edge_a_cache_modifier=(
-                (CPOL_SYSTEM if NUM_RANKS > 1 else CPOL_DEVICE)
-                if (HIDDEN * EB) % GATHER_LINE_BYTES and not POST_NORM
-                else 0
-            ),
-        )
 
-    epoch_bump(arg_parity, arg_expected, arg_epoch).launch(grid=(1, 1, 1), block=(64, 1, 1), stream=stream)
+            blk_n = block_n * fx.Int32(tile_n)
+            m_row = block_m * fx.Int32(tile_m)
+            c_addr = _addr(fx.recast_iter(fx.Int8, arg_out)) + (
+                fx.Int64(m_row) * fx.Int64(N) + fx.Int64(blk_n)
+            ) * fx.Int64(EB)
+            if const_expr(POST_NORM):
+                # the norm's backward on this tile's slice of the pool block's rows (dl2, grad_gate, a dw partial),
+                # then the block's other slices, so its whole dl2 is in memory for the A operand; a masked tile takes
+                # no rows, adds nothing and waits for nothing
+                rows_per_tile = (tile_m + N_BLOCKS_N - 1) // N_BLOCKS_N
+                first = fx.Int32(rows_per_tile) * block_n
+                left = fx.Int32(tile_m) - first
+                count = (left < fx.Int32(rows_per_tile)).select(left, fx.Int32(rows_per_tile))
+                count = (count < fx.Int32(0)).select(fx.Int32(0), count)
+                count = live.select(count, fx.Int32(0))
+                # the LDS scratch of the row sums: the tile's arena, which the GEMM fills only after the wait below
+                post_norm_bwd_rows(
+                    tid,
+                    _addr(arena.base_ptr),
+                    block,
+                    m_row + first,
+                    count,
+                    block_m * fx.Int32(N_BLOCKS_N) + block_n,
+                    _addr(arg_token_buffer),
+                    int(workspace.num_max_recv_tokens),
+                    create_buffer_resource_from_addr(_addr(arg_row_idx)),
+                    _addr(arg_norm_l2),
+                    _addr(arg_norm_dl2),
+                    create_buffer_resource_from_addr(_addr(arg_norm_rstd)),
+                    create_buffer_resource_from_addr(_addr(arg_norm_route_weight)),
+                    create_buffer_resource_from_addr(_addr(arg_norm_weight), num_records_bytes=HIDDEN * EB),
+                    _addr(arg_norm_grad_gate),
+                    _addr(arg_norm_dw_partial),
+                    HIDDEN,
+                    HAS_DW,
+                    live,
+                )
+                block_ready = _addr(arg_norm_block_ready)
+                # every wave's dl2 stores retire before the count; two rendezvous, which LLVM would fold
+                wait_mem_all()
+                fx.gpu.barrier()
+                wait_mem_all()
+                fx.gpu.barrier()
+                if fx.Int32(tid) == fx.Int32(0):
+                    atomic_add(block_ready, block_m, live.select(fx.Int64(1), fx.Int64(0)))
+                    spin_until_flag_reaches(
+                        block_ready,
+                        block_m,
+                        live.select(fx.Int64(N_BLOCKS_N), fx.Int64(0)),
+                        "agent",
+                        RANK,
+                        "post_norm_slices",
+                    )
+                fx.gpu.barrier()
+                # the block's dl2 came from other CUs: drop stale cache lines before the tile reads it
+                memory_fence(order="acquire", scope="agent")
+            nt_gemm_tile(
+                arena.base_ptr,
+                gA_base=fx.recast_iter(fx.Int8, arg_norm_dl2 if POST_NORM else arg_token_buffer),
+                lda=HIDDEN,
+                a_row0=m_row,
+                a_rows=fx.Int32(0) if POST_NORM else a_rows,
+                row_idx_table=_i32_table(arg_row_idx),
+                row_idx_base=m_row,
+                gB_base=fx.recast_iter(fx.Int8, arg_w),
+                ldb=N if B_NN else HIDDEN,
+                b_slab=fx.Int64(expert) * fx.Int64(N * HIDDEN * EB),
+                blk_n=blk_n,
+                c_addr=c_addr,
+                ldc=N,
+                m_rows=fx.Int32(tile_m),
+                n_valid=fx.Int32(N) - blk_n,
+                i32_k=fx.Int32(HIDDEN),
+                live=live,
+                tile_m=tile_m,
+                tile_n=tile_n,
+                tile_k=tile_k,
+                m_warp=m_warp,
+                n_warp=n_warp,
+                # with the post norm A is the pool block's dl2 rows, dense in pool order
+                gather=not POST_NORM,
+                idx_bits=idx_bits,
+                b_nn=B_NN,
+                issue_first=bool(issue_first),
+                lds_cosched=bool(lds_cosched),
+                i32_n=fx.Int32(N),
+                # a row edge sharing a line with a row the comm workgroups may still be writing is read
+                # past this CU's caches: device scope sees the landed bytes, and with peer ranks, whose
+                # comm workgroups write the neighbouring row from another GPU, system scope
+                edge_a_cache_modifier=(
+                    (CPOL_SYSTEM if NUM_RANKS > 1 else CPOL_DEVICE)
+                    if (HIDDEN * EB) % GATHER_LINE_BYTES and not POST_NORM
+                    else 0
+                ),
+            )
+
+        if const_expr(PERSIST):
+            # every workgroup, the comm ones once they have pushed, takes GEMM tiles from the launch's counter in
+            # Mega's order until none is left: the grid is one workgroup per CU whatever the pool size, and the CUs
+            # the comm role frees go to the GEMM
+            slot = _addr(arena.base_ptr)
+            if fx.Int32(tid) == fx.Int32(0):
+                taken = atomic_add(_addr(arg_tile_counter), fx.Int32(0), fx.Int32(1))
+                st(slot, fx.Int32(SLOT_WORD), taken, scope="workgroup", space=3)
+            fx.gpu.barrier()
+            tile = rocdl.readfirstlane(T.i32, ld(slot, fx.Int32(SLOT_WORD), scope="workgroup", space=3))
+            while tile < num_tiles:
+                _gemm_tile(tile, tile < num_tiles)
+                # the epilogue's LDS staging and the slot are free again once every wave is past them
+                fx.gpu.barrier()
+                if fx.Int32(tid) == fx.Int32(0):
+                    taken = atomic_add(_addr(arg_tile_counter), fx.Int32(0), fx.Int32(1))
+                    st(slot, fx.Int32(SLOT_WORD), taken, scope="workgroup", space=3)
+                fx.gpu.barrier()
+                tile = rocdl.readfirstlane(T.i32, ld(slot, fx.Int32(SLOT_WORD), scope="workgroup", space=3))
+        else:
+            _gemm_tile(pid, (pid >= fx.Int32(0)) & (pid < num_tiles))
+
+    epoch_bump(arg_parity, arg_expected, arg_epoch, arg_tile_counter).launch(
+        grid=(1, 1, 1), block=(64, 1, 1), stream=stream
+    )
     dispatch_gemm_nt(
         arg_out,
         arg_x,
@@ -430,6 +472,7 @@ def _launch_dispatch_gemm_nt(
         arg_norm_grad_gate,
         arg_norm_dw_partial,
         arg_norm_block_ready,
+        arg_tile_counter,
         sym_buffer,
     ).launch(grid=(grid_size, 1, 1), block=(block, 1, 1), stream=stream)
 
@@ -437,7 +480,13 @@ def _launch_dispatch_gemm_nt(
 _launch_dispatch_gemm_nt.compile_hints["llvm_options"] = {"amdgpu-expert-scheduling-mode": True}
 
 _COMPILED: dict = {}
-_CONSTEXPR0 = 27
+_CONSTEXPR0 = 28
+
+
+@functools.lru_cache(maxsize=None)
+def _tile_counter(device: torch.device) -> torch.Tensor:
+    """The persistent GEMM role's tile counter; the launch's epoch bump rearms it."""
+    return torch.zeros(1, dtype=torch.int32, device=device)
 
 
 def dispatch_gemm_nt_gfx1250(
@@ -456,6 +505,7 @@ def dispatch_gemm_nt_gfx1250(
     issue_first: int = 1,
     wmma_b2b: int = 0,
     lds_cosched: int = -1,
+    persist: bool | None = None,
 ) -> torch.Tensor:
     """Dispatch ``x`` by ``handle`` and return the L1 output over this rank's pool rows.
 
@@ -482,6 +532,7 @@ def dispatch_gemm_nt_gfx1250(
         issue_first=issue_first,
         wmma_b2b=wmma_b2b,
         lds_cosched=resolve_lds_cosched(lds_cosched, issue_first, tile_m, tile_n, m_warp, n_warp),
+        persist=_PERSIST if persist is None else persist,
     )
 
 
@@ -627,6 +678,7 @@ def _run(
     issue_first,
     wmma_b2b,
     lds_cosched,
+    persist=False,
 ):
     _require_gfx1250(x.device)
     symm = get_symm_buffer_for_mega_moe()
@@ -692,11 +744,16 @@ def _run(
         _as_ptr(symm._dispatch_expected),
         _as_ptr(symm._dispatch_epoch),
         *norm_args,
+        _as_ptr(_tile_counter(x.device)),
         symm.get_sym_buffer(),
         torch.cuda.current_stream(),
         # the comm workgroups, then the GEMM tiles of this call's pool (the prologue's
         # num_tile_blocks), or dispatch-only's one waiter: masked worst-case tiles would drain last
-        num_dispatch_cu + (1 if dispatch_only else handle.pool_row_to_route.numel() // BLOCK_M * n_blocks_n),
+        # PERSIST: one workgroup per CU, the comm ones included
+        torch.cuda.get_device_properties(x.device).multi_processor_count
+        if persist
+        else num_dispatch_cu
+        + (1 if dispatch_only else handle.pool_row_to_route.numel() // BLOCK_M * n_blocks_n),
         N,
         K,
         n_blocks_n,
@@ -726,6 +783,7 @@ def _run(
         post_norm is not None,
         bool(norm.get("has_dw", False)),
         _DISPATCH_TDM,
+        bool(persist),
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)

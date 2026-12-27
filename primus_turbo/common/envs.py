@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     PT_MEGA_FP8_L2_COMBINE_CU: int | None = None
     PRIMUS_TURBO_MEGA_DISPATCH_TDM: bool = True
     PRIMUS_TURBO_MEGA_COMBINE_TDM: bool = True
+    PRIMUS_TURBO_MEGA_GEMM_PERSIST: bool = False
     PRIMUS_TURBO_DEEPEP_CPU_TIMEOUT: int = 300
     PRIMUS_TURBO_DEEPEP_DISABLE_CHEAP_FENCE: bool = False
     PRIMUS_TURBO_DEEPEP_V2_TDM_GUARD: str = "off"
@@ -392,6 +393,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # The combine moves its rows to the peer GPUs with TDM. "0" keeps the per-lane stores, for
     # comparison. Read once, at import of ``primus_turbo.flydsl.mega.gfx1250.bf16.gemm_combine_kernel``.
     "PRIMUS_TURBO_MEGA_COMBINE_TDM": lambda: os.getenv("PRIMUS_TURBO_MEGA_COMBINE_TDM", "1") == "1",
+    # The fused dispatch + L1 GEMM's GEMM role as persistent workgroups (one per CU, the comm ones joining once
+    # they have pushed) taking tiles from a counter. Read once, at import of
+    # ``primus_turbo.flydsl.mega.gfx1250.bf16.dispatch_gemm_kernel``.
+    "PRIMUS_TURBO_MEGA_GEMM_PERSIST": lambda: os.getenv("PRIMUS_TURBO_MEGA_GEMM_PERSIST", "0") == "1",
     # ================== JAX grouped GEMM (hipBLASLt / FlyDSL) ==================
     # Directory for the FlyDSL FFI trampoline library (libflydsl_launch.so), built with hipcc on
     # first use. Read when the trampoline is first built.
