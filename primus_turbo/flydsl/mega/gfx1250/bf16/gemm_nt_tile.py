@@ -182,6 +182,7 @@ def nt_gemm_tile(
     c_add_wait=None,
     c_add_batch: int = 8,
     b_mcast_mask=None,
+    a_mcast_mask=None,
     mc_early: bool = True,
     issue_only: bool = False,
     k0_issued: bool = False,
@@ -349,7 +350,7 @@ def nt_gemm_tile(
         else:
             a_off = a_byte_off
         gt_a = _gv(gA_base, a_off, (tile_m, KB), (KB, 1))
-        atom_a = _tdm(gt_a, m_ext, lda_b)
+        atom_a = _tdm(gt_a, m_ext, lda_b, a_mcast_mask)
 
     def issue(s, kt, prologue=False):
         pa = _buf_ptr(s)
@@ -661,15 +662,19 @@ def _launch_mega_nt(
     mc_early: Constexpr[int] = 1,
     prefetch: Constexpr[int] = 0,
     xcd_band: Constexpr[int] = 0,
+    mc_n: Constexpr[int] = 1,
 ):
     block = m_warp * n_warp * WAVE
+    MC = mc_m * mc_n
+    if mc_n > 1 and (persist or gather or N_BLOCKS_N % mc_n):
+        raise ValueError(f"mc_n={mc_n}: the per-tile launch, a dense A and mc_n dividing the N blocks")
     PITCH = tile_geometry(tile_m, tile_n, tile_k, bool(b_nn))[2]
     if prefetch and not persist:
         raise ValueError("prefetch takes the persistent walk")
     arena_bytes = tile_geometry(tile_m, tile_n, tile_k, bool(b_nn))[3]
     if arena_bytes > GFX1250_LDS_BYTES:
         raise ValueError(f"LDS arena {arena_bytes} B exceeds {GFX1250_LDS_BYTES} B")
-    if mc_m > 1 and (mc_m not in (2, 4) or not persist or persist % mc_m or group_m % mc_m):
+    if mc_m > 1 and persist and (mc_m not in (2, 4) or persist % mc_m or group_m % mc_m):
         raise ValueError(f"mc_m={mc_m} needs mc_m 2 or 4 dividing persist={persist} and group_m={group_m}")
 
     @flyc.kernel(name="kernel_mega_nt", known_block_size=[block, 1, 1])
@@ -697,7 +702,47 @@ def _launch_mega_nt(
             base_ptr, real_tiles, gA, gB, c_base, arg_row_idx, arg_tile_to_expert, i32_k, i32_n, i32_a_rows,
             LDA, LDB, LDC, B_GRP_ELEMS, tile_m, tile_n, tile_k, m_warp, n_warp, gather, idx_bits, b_nn,
         )  # fmt: skip
-        if const_expr(mc_m > 1):
+        if const_expr(mc_m * mc_n > 1 and not persist):
+            # one tile per workgroup, in clusters of mc_m x mc_n adjacent tiles (flat id lx + ly * mc_m): the mc_n
+            # peers of a pool block share its A rows (dense A), the mc_m peers of an N block share B when their
+            # pool blocks are live blocks of one expert
+            mc = mc_m * mc_n
+            pid = fx.Int32(fx.block_idx.x)
+            lid = pid % fx.Int32(mc)
+            lx = lid % fx.Int32(mc_m)
+            ly = lid // fx.Int32(mc_m)
+            m_c = (real_tiles + fx.Int32(mc_m - 1)) // fx.Int32(mc_m)
+            n_c = N_BLOCKS_N // mc_n
+            total_c = m_c * fx.Int32(n_c)
+            ct_live = pid // fx.Int32(mc) < total_c
+            ct = ct_live.select(pid // fx.Int32(mc), fx.Int32(0))
+            mp, np_ = _mega_tile_coords(
+                _xcd_band(ct, total_c, xcd_band // mc), m_c, n_c, max(group_m // mc_m, 1)
+            )
+            bm0 = mp * fx.Int32(mc_m)
+            bm = bm0 + lx
+            bn = np_ * fx.Int32(mc_n) + ly
+            live = ct_live & (bm < real_tiles)
+            a_mask = None
+            if const_expr(mc_n > 1):
+                a_pat = sum(1 << (y * mc_m) for y in range(mc_n))
+                a_mask = rocdl.readfirstlane(T.i32, live.select(fx.Int32(a_pat) << lx, fx.Int32(0)))
+            b_mask = None
+            if const_expr(mc_m > 1):
+                expert0 = _i32_table(arg_tile_to_expert)[bm0]
+                share = ct_live & (bm0 + fx.Int32(mc_m - 1) < real_tiles)
+                for j in range_constexpr(1, mc_m):
+                    share = share & (_i32_table(arg_tile_to_expert)[bm0 + fx.Int32(j)] == expert0)
+                b_pat = (1 << mc_m) - 1
+                b_mask = rocdl.readfirstlane(
+                    T.i32, share.select(fx.Int32(b_pat) << (ly * fx.Int32(mc_m)), fx.Int32(0))
+                )
+            _cluster.cluster_barrier()
+            mega_nt_tile_at(
+                live.select(bm, fx.Int32(0)), live.select(bn, fx.Int32(0)), live, *tail,
+                b_mcast_mask=b_mask, a_mcast_mask=a_mask, mc_early=mc_early,
+            )  # fmt: skip
+        elif const_expr(mc_m > 1):
             # Clusters of mc_m workgroups walk cluster tiles (mc_m consecutive pool blocks, one N block); the peers
             # take its pool blocks and share B when all of them are live blocks of one expert. Every peer of a
             # cluster runs the same trip count, dead peers included, so the cluster barriers pair.
@@ -786,12 +831,12 @@ def _launch_mega_nt(
 
     kernel_mega_nt(
         arg_c, arg_a, arg_b, arg_row_idx, arg_tile_to_expert, arg_num_tile_blocks, i32_k, i32_n, i32_a_rows,
-        value_attrs=({"rocdl.cluster_dims": f"{mc_m},1,1"} if mc_m > 1 else None),
+        value_attrs=({"rocdl.cluster_dims": f"{MC},1,1"} if MC > 1 else None),
     ).launch(
-        grid=(persist or MAX_TILES * N_BLOCKS_N, 1, 1),
+        grid=(persist or -(-MAX_TILES // mc_m) * mc_m * N_BLOCKS_N, 1, 1),
         block=(block, 1, 1),
         stream=stream,
-        cluster=((mc_m, 1, 1) if mc_m > 1 else None),
+        cluster=((MC, 1, 1) if MC > 1 else None),
     )  # fmt: skip
 
 
@@ -918,6 +963,7 @@ def mega_grouped_gemm_nt_gfx1250(
     mc_early: int = 1,
     prefetch: int = 0,
     xcd_band: int = 0,
+    mc_n: int = 1,
 ) -> torch.Tensor:
     """``out[p] = a[row_idx[p]] @ b[e(p)].T`` per pool row ``p`` (``a[p]`` when ``row_idx`` is None);
     ``persist`` > 0: that many workgroups walk the live tiles instead of one workgroup per tile; ``mc_m`` > 1 (with
@@ -984,6 +1030,7 @@ def mega_grouped_gemm_nt_gfx1250(
         mc_early,
         prefetch,
         xcd_band,
+        mc_n,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)
