@@ -611,6 +611,11 @@ def gemm_combine_nt_gfx1250(
     and scaled by its routing weight before the sum (Muse Spark's post-expert norm, see
     ``ep_intranode._sum_pool_rows_post_norm``); the call returns ``(out, l2, rstd)``, the L2 output and the
     per-pool-row f32 rstd the norm's backward reads (padding rows' rstd unset)."""
+    import os as _os  # EXPERIMENT ONLY (not for merge): lead combine sweep
+
+    if w2 is not None and not num_lead_combine:
+        num_lead_combine = int(_os.environ.get("MEGA_EXP_LEAD", "0"))
+        lead_gemm_percent = int(_os.environ.get("MEGA_EXP_LEAD_PCT", str(lead_gemm_percent)))
     if wmma_b2b is None:
         wmma_b2b = 0 if b_nn else 1
     lds_cosched = resolve_lds_cosched(lds_cosched, issue_first, tile_m, tile_n, m_warp, n_warp)
@@ -737,7 +742,7 @@ def gemm_combine_nt_gfx1250(
         float(post_norm_eps) if has_post_norm else 0.0,
         _COMBINE_TDM and N % (WAVE * 8) == 0 and not has_bias,
         # lead combine workgroups sit inside the GEMM tiles' ids
-        0 if num_lead_combine else _XCD_BAND,
+        0 if num_lead_combine % 8 else _XCD_BAND,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)
