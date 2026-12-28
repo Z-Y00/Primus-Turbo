@@ -42,7 +42,9 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl.expr import arith, const_expr, rocdl
+from flydsl._mlir.dialects import llvm as _llvm
+from flydsl.expr import arith, const_expr, range_constexpr, rocdl
+from flydsl.expr.arith import _to_raw as _raw
 from flydsl.expr.typing import Constexpr, T
 
 import primus_turbo.common.envs as envs
@@ -71,7 +73,9 @@ from primus_turbo.flydsl.mega.gfx1250.prims import (
     CPOL_DEVICE_STREAM,
     atomic_add,
     cast,
+    elem_ptr,
     ld,
+    read_clock,
     st,
     wait_mem_all,
 )
@@ -120,6 +124,7 @@ def _launch_gemm_combine_nt(
     arg_reduce_expected: fx.Pointer,
     arg_epoch: fx.Pointer,
     arg_chunk_counter: fx.Pointer,
+    arg_chunk_table: fx.Pointer,
     arg_grad_gate: fx.Pointer,
     arg_grad_topk_weights: fx.Pointer,
     arg_bias: fx.Pointer,
@@ -158,6 +163,8 @@ def _launch_gemm_combine_nt(
     POST_NORM_EPS: Constexpr[float] = 0.0,
     COMBINE_TDM: Constexpr[bool] = False,
     XCD_BAND: Constexpr[int] = 0,
+    TL_ADDR: Constexpr[int] = 0,
+    OPP_COMBINE: Constexpr[int] = 0,
 ):
     block = m_warp * n_warp * WAVE
     # COMBINE_ONLY: the L2 output comes in through ``arg_l2``, computed elsewhere (the MXFP8 Mega's grouped
@@ -170,6 +177,8 @@ def _launch_gemm_combine_nt(
     if arena_bytes > GFX1250_LDS_BYTES:
         raise ValueError(f"LDS arena {arena_bytes} B exceeds {GFX1250_LDS_BYTES} B")
     NUM_COMBINE = NUM_LEAD_COMBINE + NUM_TAIL_COMBINE
+    SEGS_PER_LANE = (NUM_EXPERTS + 63) // 64
+    assert not OPP_COMBINE or NUM_EXPERTS % 64 == 0, "the chunk table takes whole lanes of segments"
     num_experts_per_rank = NUM_EXPERTS // NUM_RANKS
 
     @flyc.kernel(name="mega_gfx1250_combine_epoch_bump", known_block_size=[64, 1, 1])
@@ -179,6 +188,8 @@ def _launch_gemm_combine_nt(
         arg_reduce_expected: fx.Pointer,
         arg_epoch: fx.Pointer,
         arg_chunk_counter: fx.Pointer,
+        arg_recv_fold_count: fx.Pointer,
+        arg_chunk_table: fx.Pointer,
     ):
         """Flip the parity; the new bank expects N_BLOCKS_N more per pool block and one more per route.
 
@@ -195,6 +206,7 @@ def _launch_gemm_combine_nt(
         if tid == fx.Int32(0):
             st(_addr(arg_chunk_counter), fx.Int32(0), fx.Int32(0))
             st(_addr(arg_chunk_counter), fx.Int32(1), fx.Int32(0))
+            st(_addr(arg_chunk_counter), fx.Int32(2), fx.Int32(0))
             st(parity_addr, fx.Int32(0), new_parity)
             st(combine_addr, bank, new_combine)
             st(reduce_addr, bank, new_reduce)
@@ -204,6 +216,36 @@ def _launch_gemm_combine_nt(
             st(_addr(arg_epoch), slot * fx.Int32(EPOCH_SLOT_WORDS) + fx.Int32(1), new_combine)
             st(_addr(arg_epoch), slot * fx.Int32(EPOCH_SLOT_WORDS) + fx.Int32(2), new_reduce)
             slot = slot + fx.Int32(64)
+        if const_expr(OPP_COMBINE):
+            # the combine's chunk table for the GEMM workgroups: [s] segment s's first chunk, [NUM_EXPERTS] the
+            # chunk count, [NUM_EXPERTS + 1 + c] chunk c's segment. 64 lanes, SEGS_PER_LANE segments each.
+            bump_lds = fx.SharedAllocator(static=False)
+            bump_lds.allocate(64 * 4)
+            lds_sum = _addr(bump_lds.base_ptr)
+            table = _addr(arg_chunk_table)
+            seg0 = tid * fx.Int32(SEGS_PER_LANE)
+            mine = fx.Int32(0)
+            for j in range_constexpr(SEGS_PER_LANE):
+                fold = _i32_table(arg_recv_fold_count)[seg0 + fx.Int32(j)]
+                mine = mine + (fold + fx.Int32(_FOLD_CHUNK_ROWS - 1)) // fx.Int32(_FOLD_CHUNK_ROWS)
+            st(lds_sum, tid, mine, scope="workgroup", space=3)
+            fx.gpu.barrier()
+            if tid == fx.Int32(0):
+                running = fx.Int32(0)
+                for t in range(fx.Int32(64)):
+                    n_t = ld(lds_sum, t, scope="workgroup", space=3)
+                    st(lds_sum, t, running, scope="workgroup", space=3)
+                    running = running + n_t
+                st(table, fx.Int32(NUM_EXPERTS), running)
+            fx.gpu.barrier()
+            first = ld(lds_sum, tid, scope="workgroup", space=3)
+            for j in range_constexpr(SEGS_PER_LANE):
+                fold = _i32_table(arg_recv_fold_count)[seg0 + fx.Int32(j)]
+                n_j = (fold + fx.Int32(_FOLD_CHUNK_ROWS - 1)) // fx.Int32(_FOLD_CHUNK_ROWS)
+                st(table, seg0 + fx.Int32(j), first)
+                for c in range(n_j):
+                    st(table, fx.Int32(NUM_EXPERTS + 1) + first + c, seg0 + fx.Int32(j))
+                first = first + n_j
 
     @flyc.kernel(name="gemm_combine_nt", known_block_size=[block, 1, 1])
     def gemm_combine_nt(
@@ -226,6 +268,7 @@ def _launch_gemm_combine_nt(
         arg_reduce_expected: fx.Pointer,
         arg_epoch: fx.Pointer,
         arg_chunk_counter: fx.Pointer,
+        arg_chunk_table: fx.Pointer,
         arg_grad_gate: fx.Pointer,
         arg_grad_topk_weights: fx.Pointer,
         arg_bias: fx.Pointer,
@@ -242,6 +285,14 @@ def _launch_gemm_combine_nt(
         base_ptr = arena.base_ptr
         tid = fx.thread_idx.x
         bid = fx.Int32(fx.block_idx.x)
+
+        def _tl(slot):
+            # EXPERIMENT ONLY: per-workgroup realtime stamps, [bid][start, role done, reduce start, end]
+            if const_expr(TL_ADDR):
+                if fx.Int32(tid) == fx.Int32(0):
+                    st(fx.Int64(TL_ADDR), bid * fx.Int32(4) + fx.Int32(slot), read_clock())
+
+        _tl(0)
 
         # token pools are N wide (the model hidden); hoist everything workspace-derived above
         # the branches (the rewriter can't carry Workspace)
@@ -289,6 +340,57 @@ def _launch_gemm_combine_nt(
             is_lead_combine, bid - combine_start, bid - tail_combine_start + fx.Int32(NUM_LEAD_COMBINE)
         )
         gemm_block_idx = arith.select(bid < combine_start, bid, bid - fx.Int32(NUM_LEAD_COMBINE))
+
+        def _combine_rows(segment_idx, first_fold_row, num_fold_rows):
+            combine_bf16_tile(
+                sym_buffer,
+                workspace,
+                thread_index=tid,
+                segment_idx=segment_idx,
+                first_fold_row=first_fold_row,
+                num_fold_rows=num_fold_rows,
+                recv_dst_rank_res=create_buffer_resource_from_addr(_addr(arg_recv_dst_rank)),
+                pool_row_to_route_res=create_buffer_resource_from_addr(_addr(arg_pool_row_to_route)),
+                pool_row_to_recv_token_res=create_buffer_resource_from_addr(
+                    _addr(arg_pool_row_to_recv_token)
+                ),
+                recv_token_to_pool_rows_res=create_buffer_resource_from_addr(
+                    _addr(arg_recv_token_to_pool_rows)
+                ),
+                l2_ptr=l2_base,
+                epoch=expected_reduce,
+                reduce_bank=reduce_bank,
+                grad_gate_res=(
+                    create_buffer_resource_from_addr(_addr(arg_grad_gate)) if HAS_GRAD_GATE else None
+                ),
+                has_grad_gate=HAS_GRAD_GATE,
+                bias=(
+                    (
+                        _addr(arg_bias),
+                        create_buffer_resource_from_addr(_addr(arg_tile_to_expert)),
+                        create_buffer_resource_from_addr(_addr(arg_bias_scale)),
+                    )
+                    if HAS_BIAS
+                    else None
+                ),
+                block_threads=block,
+                row_lds=cast(_addr(base_ptr), T.i32) + fx.Int32(row_lds_offset)
+                if const_expr(COMBINE_TDM)
+                else None,
+                post_norm=(
+                    (
+                        create_buffer_resource_from_addr(_addr(arg_norm_weight), num_records_bytes=N * EB),
+                        create_buffer_resource_from_addr(_addr(arg_route_weight)),
+                        create_buffer_resource_from_addr(
+                            _addr(arg_rstd), num_records_bytes=MAX_TILES * BLOCK_M * 4
+                        ),
+                        fx.Int32(MAX_TILES * BLOCK_M),
+                        POST_NORM_EPS,
+                    )
+                    if HAS_POST_NORM
+                    else None
+                ),
+            )
 
         # ---- GEMM role: straight-line for every workgroup, masked by `live` ----
         is_gemm = arith.select(is_combine, fx.Int32(0), fx.Int32(1)) == fx.Int32(1)
@@ -340,6 +442,67 @@ def _launch_gemm_combine_nt(
             if live:
                 if fx.Int32(tid) == fx.Int32(0):
                     atomic_add(combine_flag_base, combine_bank + block_m, fx.Int64(1))
+                _tl(1)
+                if const_expr(OPP_COMBINE):
+                    # Before it leaves, the tile pushes the next combine chunk if every pool block the chunk
+                    # needs is done already: a peek and a compare-and-swap on the chunk counter, no wait, so a
+                    # tile never holds its CU for another. The tail combine workgroups take what is left.
+                    ctr = _addr(arg_chunk_counter)
+                    table = _addr(arg_chunk_table)
+                    opp_lds = _addr(base_ptr)
+                    if fx.Int32(tid) == fx.Int32(0):
+                        claimed = fx.Int32(-1)
+                        seg = fx.Int32(0)
+                        first_row = fx.Int32(0)
+                        n_rows = fx.Int32(0)
+                        c = ld(ctr, fx.Int32(0))
+                        total = ld(table, fx.Int32(NUM_EXPERTS))
+                        if c < total:
+                            seg = ld(table, fx.Int32(NUM_EXPERTS + 1) + c)
+                            part_offset = (c - ld(table, seg)) * fx.Int32(_FOLD_CHUNK_ROWS)
+                            fold_count = _i32_table(arg_recv_fold_count)[seg]
+                            first_row = _i32_table(arg_recv_start_row)[seg] + part_offset
+                            n_rows = arith.select(
+                                fold_count - part_offset < fx.Int32(_FOLD_CHUNK_ROWS),
+                                fold_count - part_offset,
+                                fx.Int32(_FOLD_CHUNK_ROWS),
+                            )
+                            last_tile_m = (first_row + n_rows - fx.Int32(1)) // fx.Int32(BLOCK_M)
+                            w = ld(ctr, fx.Int32(2))
+                            ready = fx.Int32(1)
+                            while (w <= last_tile_m) & (ready == fx.Int32(1)):
+                                done = (
+                                    ld(combine_flag_base, combine_bank + w, dtype=fx.T.i64)
+                                    >= expected_combine
+                                )
+                                ready = arith.select(done, fx.Int32(1), fx.Int32(0))
+                                w = arith.select(done, w + fx.Int32(1), w)
+                            if ready == fx.Int32(1):
+                                # every block below w is done; a racing lower store only costs a later re-check
+                                st(ctr, fx.Int32(2), w)
+                                res = _llvm.cmpxchg(
+                                    elem_ptr(ctr, fx.Int32(0), "global", 4),
+                                    _raw(c),
+                                    _raw(c + fx.Int32(1)),
+                                    _llvm.AtomicOrdering.acq_rel,
+                                    _llvm.AtomicOrdering.monotonic,
+                                    syncscope="agent",
+                                )
+                                old = fx.Int32(_llvm.extractvalue(T.i32, res, [0]))
+                                claimed = arith.select(old == c, c, fx.Int32(-1))
+                        st(opp_lds, fx.Int32(0), claimed, scope="workgroup", space=3)
+                        st(opp_lds, fx.Int32(1), seg, scope="workgroup", space=3)
+                        st(opp_lds, fx.Int32(2), first_row, scope="workgroup", space=3)
+                        st(opp_lds, fx.Int32(3), n_rows, scope="workgroup", space=3)
+                    wait_mem_all()
+                    fx.gpu.barrier()
+                    claimed = rocdl.readfirstlane(T.i32, ld(opp_lds, fx.Int32(0), scope="workgroup", space=3))
+                    if claimed >= fx.Int32(0):
+                        _combine_rows(
+                            rocdl.readfirstlane(T.i32, ld(opp_lds, fx.Int32(1), scope="workgroup", space=3)),
+                            rocdl.readfirstlane(T.i32, ld(opp_lds, fx.Int32(2), scope="workgroup", space=3)),
+                            rocdl.readfirstlane(T.i32, ld(opp_lds, fx.Int32(3), scope="workgroup", space=3)),
+                        )
 
         if is_combine:
             # Work items are _FOLD_CHUNK_ROWS-row chunks of the fold rows of all segments, in pool
@@ -408,58 +571,11 @@ def _launch_gemm_combine_nt(
                 next_tile_m = arith.select(last_tile_m < next_tile_m, next_tile_m, last_tile_m + fx.Int32(1))
                 wait_mem_all()
                 fx.gpu.barrier()
-                combine_bf16_tile(
-                    sym_buffer,
-                    workspace,
-                    thread_index=tid,
-                    segment_idx=segment_idx,
-                    first_fold_row=start_row + part_offset,
-                    num_fold_rows=num_part_rows,
-                    recv_dst_rank_res=create_buffer_resource_from_addr(_addr(arg_recv_dst_rank)),
-                    pool_row_to_route_res=create_buffer_resource_from_addr(_addr(arg_pool_row_to_route)),
-                    pool_row_to_recv_token_res=create_buffer_resource_from_addr(
-                        _addr(arg_pool_row_to_recv_token)
-                    ),
-                    recv_token_to_pool_rows_res=create_buffer_resource_from_addr(
-                        _addr(arg_recv_token_to_pool_rows)
-                    ),
-                    l2_ptr=l2_base,
-                    epoch=expected_reduce,
-                    reduce_bank=reduce_bank,
-                    grad_gate_res=(
-                        create_buffer_resource_from_addr(_addr(arg_grad_gate)) if HAS_GRAD_GATE else None
-                    ),
-                    has_grad_gate=HAS_GRAD_GATE,
-                    bias=(
-                        (
-                            _addr(arg_bias),
-                            create_buffer_resource_from_addr(_addr(arg_tile_to_expert)),
-                            create_buffer_resource_from_addr(_addr(arg_bias_scale)),
-                        )
-                        if HAS_BIAS
-                        else None
-                    ),
-                    block_threads=block,
-                    row_lds=cast(lds, T.i32) + fx.Int32(row_lds_offset) if const_expr(COMBINE_TDM) else None,
-                    post_norm=(
-                        (
-                            create_buffer_resource_from_addr(
-                                _addr(arg_norm_weight), num_records_bytes=N * EB
-                            ),
-                            create_buffer_resource_from_addr(_addr(arg_route_weight)),
-                            create_buffer_resource_from_addr(
-                                _addr(arg_rstd), num_records_bytes=MAX_TILES * BLOCK_M * 4
-                            ),
-                            fx.Int32(MAX_TILES * BLOCK_M),
-                            POST_NORM_EPS,
-                        )
-                        if HAS_POST_NORM
-                        else None
-                    ),
-                )
+                _combine_rows(segment_idx, start_row + part_offset, num_part_rows)
                 chunk = rocdl.readfirstlane(T.i32, ld(lds, fx.Int32(1), scope="workgroup", space=3))
                 fx.gpu.barrier()  # every wave has the chunk before thread 0 takes the next one
 
+            _tl(1)
             # ---- reduce: every chunk is taken by a running workgroup, so the flags waited on come ----
             # pool blocks this call left empty still have to reach the never-reset expected
             num_empty_tiles_m = fx.Int32(MAX_TILES) - num_tiles_m
@@ -473,6 +589,7 @@ def _launch_gemm_combine_nt(
             # tokens are taken from a counter too: the workgroups do not all become resident at
             # once (blocks are spread over the XCDs unevenly), and a late one must not hold a
             # static share of the tokens
+            _tl(2)
             group_tokens = block // 64
             take_tokens = _REDUCE_GROUPS_PER_TAKE * group_tokens
             num_tokens = rocdl.readfirstlane(T.i32, _i32_table(arg_num_tokens_per_rank)[fx.Int32(RANK)])
@@ -516,10 +633,17 @@ def _launch_gemm_combine_nt(
                 fx.gpu.barrier()
                 take = rocdl.readfirstlane(T.i32, ld(lds, fx.Int32(1), scope="workgroup", space=3))
                 fx.gpu.barrier()  # every wave has the take before thread 0 takes the next one
+            _tl(3)
 
-    epoch_bump(arg_parity, arg_combine_expected, arg_reduce_expected, arg_epoch, arg_chunk_counter).launch(
-        grid=(1, 1, 1), block=(64, 1, 1), stream=stream
-    )
+    epoch_bump(
+        arg_parity,
+        arg_combine_expected,
+        arg_reduce_expected,
+        arg_epoch,
+        arg_chunk_counter,
+        arg_recv_fold_count,
+        arg_chunk_table,
+    ).launch(grid=(1, 1, 1), block=(64, 1, 1), stream=stream)
     gemm_combine_nt(
         arg_out,
         arg_act,
@@ -540,6 +664,7 @@ def _launch_gemm_combine_nt(
         arg_reduce_expected,
         arg_epoch,
         arg_chunk_counter,
+        arg_chunk_table,
         arg_grad_gate,
         arg_grad_topk_weights,
         arg_bias,
@@ -559,10 +684,39 @@ _COMPILED: dict = {}
 @functools.lru_cache(maxsize=None)
 def _chunk_counter(device: torch.device) -> torch.Tensor:
     """The combine chunk and reduce token counters; the launch's epoch bump rearms them."""
-    return torch.zeros(2, dtype=torch.int32, device=device)
+    return torch.zeros(3, dtype=torch.int32, device=device)
 
 
-_CONSTEXPR0 = 29
+_CONSTEXPR0 = 30
+
+
+@functools.lru_cache(maxsize=None)
+def _chunk_table(num_experts: int, num_max_pool_tokens: int, device: torch.device) -> torch.Tensor:
+    """The combine chunk table the epoch bump fills (see the launcher); one per device, rewritten every launch."""
+    max_chunks = num_max_pool_tokens // _FOLD_CHUNK_ROWS + num_experts
+    return torch.zeros(num_experts + 1 + max_chunks, dtype=torch.int32, device=device)
+
+
+_TL: dict = {}  # EXPERIMENT ONLY: timeline buffers per b_nn, dumped at exit
+
+
+def _tl_buffer(b_nn, device):
+    import atexit
+    import os as _os
+
+    if not _TL:
+        rank = int(get_symm_buffer_for_mega_moe().rank)
+
+        def _dump():
+            torch.cuda.synchronize()
+            path = f"{_os.environ['MEGA_EXP_TL']}_rank{rank}.pt"
+            torch.save({k: v.cpu() for k, v in _TL.items()}, path)
+
+        atexit.register(_dump)
+    key = "nn" if b_nn else "nt"
+    if key not in _TL:
+        _TL[key] = torch.zeros(16384 * 4, dtype=torch.int64, device=device)
+    return _TL[key]
 
 
 def gemm_combine_nt_gfx1250(
@@ -699,6 +853,7 @@ def gemm_combine_nt_gfx1250(
         _as_ptr(symm._reduce_expected),
         _as_ptr(symm._combine_epoch),
         _as_ptr(_chunk_counter(act.device)),
+        _as_ptr(_chunk_table(int(symm.num_experts), int(symm.num_max_pool_tokens), act.device)),
         # traced out without a grad gate; any device tensor fills them
         _as_ptr(grad_gate if has_grad_gate else out),
         _as_ptr(grad_topk_weights if has_grad_gate else out),
@@ -743,6 +898,10 @@ def gemm_combine_nt_gfx1250(
         _COMBINE_TDM and N % (WAVE * 8) == 0 and not has_bias,
         # lead combine workgroups sit inside the GEMM tiles' ids
         0 if num_lead_combine % 8 else _XCD_BAND,
+        _tl_buffer(b_nn, act.device).zero_().data_ptr()
+        if _os.environ.get("MEGA_EXP_TL") and not combine_only
+        else 0,
+        int(_os.environ.get("MEGA_EXP_OPP", "0")) if not combine_only else 0,
     )
     key = args[_CONSTEXPR0:]
     fn = _COMPILED.get(key)
