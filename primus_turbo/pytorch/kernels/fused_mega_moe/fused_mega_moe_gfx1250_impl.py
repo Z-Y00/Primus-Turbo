@@ -223,6 +223,22 @@ def stage2_backward(
     return grad_l1, grad_gate, None if dw2_out is not None else dW2.to(w2.dtype), d_fc1_bias, d_fc2_bias
 
 
+_DW1_STREAMS: dict = {}
+
+
+def _dw1_stream(device) -> torch.cuda.Stream:
+    """The side stream dW1 runs on while the L1 dgrad's combine drains (one per device)."""
+    if device not in _DW1_STREAMS:
+        _DW1_STREAMS[device] = torch.cuda.Stream(device=device)
+    return _DW1_STREAMS[device]
+
+
+def _side_dw1():
+    import os as _os  # EXPERIMENT ONLY (not for merge)
+
+    return _os.environ.get("MEGA_EXP_SIDE_DW1", "0") == "1"
+
+
 def stage1_backward(grad_l1, saved_x, w1, handle, topk_idx, grad_gate, dw1_out=None):
     """L1 dgrad + combine + reduce with the routing-weight gradient, then dW1.
 
@@ -232,6 +248,22 @@ def stage1_backward(grad_l1, saved_x, w1, handle, topk_idx, grad_gate, dw1_out=N
     # buffer while the L1 dgrad + combine below runs, instead of a dispatch exposed after it
     x_redispatch = get_x_redispatch(get_symm_buffer_for_mega_moe())
     x_redispatch.push(saved_x.contiguous())
+    if _side_dw1():
+        main = torch.cuda.current_stream()
+        inputs_ready = main.record_event()
+        dx, grad_topk_weights = gemm_combine_nt_gfx1250(
+            grad_l1, w1, handle, topk_idx, grad_gate=grad_gate, b_nn=True
+        )
+        side = _dw1_stream(grad_l1.device)
+        side.wait_event(inputs_ready)
+        with torch.cuda.stream(side):
+            x_recv = x_redispatch.wait()
+            dW1 = _wgrad(grad_l1, x_recv, handle, dw1_out, gathered="b")
+        grad_l1.record_stream(side)
+        main.wait_stream(side)
+        if dw1_out is None:
+            dW1.record_stream(main)
+        return dx, grad_topk_weights, None if dw1_out is not None else dW1.to(w1.dtype)
     dx, grad_topk_weights = gemm_combine_nt_gfx1250(
         grad_l1, w1, handle, topk_idx, grad_gate=grad_gate, b_nn=True
     )
@@ -400,13 +432,21 @@ def stage1_backward_fp32_accum(grad_l1, saved_x, w1, handle, topk_idx, grad_gate
     """
     x_redispatch = get_x_redispatch(get_symm_buffer_for_mega_moe())
     x_redispatch.push(saved_x.contiguous())
+    main = torch.cuda.current_stream()
+    inputs_ready = main.record_event()
     dx, grad_topk_weights = gemm_combine_nt_gfx1250(
         grad_l1, w1, handle, topk_idx, grad_gate=grad_gate, b_nn=True
     )
-    x_recv = x_redispatch.wait()
-    rows = grad_l1.shape[0]
-    idx = handle.pool_row_to_recv_token[:rows].clamp_max(x_recv.shape[0] - 1).long()
-    x_pool = x_recv.index_select(0, idx)
-    # dW1[e] = grad_l1[e].T @ x_pool[e] -> [E, 2 * inter, hidden]
-    _fp32_wgrad(grad_l1, x_pool, handle, dw1_out)
+    side = _dw1_stream(grad_l1.device) if _side_dw1() else main
+    side.wait_event(inputs_ready)
+    with torch.cuda.stream(side):
+        x_recv = x_redispatch.wait()
+        rows = grad_l1.shape[0]
+        idx = handle.pool_row_to_recv_token[:rows].clamp_max(x_recv.shape[0] - 1).long()
+        x_pool = x_recv.index_select(0, idx)
+        # dW1[e] = grad_l1[e].T @ x_pool[e] -> [E, 2 * inter, hidden]
+        _fp32_wgrad(grad_l1, x_pool, handle, dw1_out)
+    if side is not main:
+        grad_l1.record_stream(side)
+        main.wait_stream(side)
     return dx, grad_topk_weights

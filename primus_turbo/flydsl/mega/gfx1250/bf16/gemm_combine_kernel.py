@@ -178,7 +178,6 @@ def _launch_gemm_combine_nt(
         raise ValueError(f"LDS arena {arena_bytes} B exceeds {GFX1250_LDS_BYTES} B")
     NUM_COMBINE = NUM_LEAD_COMBINE + NUM_TAIL_COMBINE
     SEGS_PER_LANE = (NUM_EXPERTS + 63) // 64
-    assert not OPP_COMBINE or NUM_EXPERTS % 64 == 0, "the chunk table takes whole lanes of segments"
     num_experts_per_rank = NUM_EXPERTS // NUM_RANKS
 
     @flyc.kernel(name="mega_gfx1250_combine_epoch_bump", known_block_size=[64, 1, 1])
@@ -225,9 +224,19 @@ def _launch_gemm_combine_nt(
             table = _addr(arg_chunk_table)
             seg0 = tid * fx.Int32(SEGS_PER_LANE)
             mine = fx.Int32(0)
+
+            def _seg_chunks(s_idx):
+                # lanes past the last segment count none
+                in_range = s_idx < fx.Int32(NUM_EXPERTS)
+                fold = _i32_table(arg_recv_fold_count)[arith.select(in_range, s_idx, fx.Int32(0))]
+                return arith.select(
+                    in_range,
+                    (fold + fx.Int32(_FOLD_CHUNK_ROWS - 1)) // fx.Int32(_FOLD_CHUNK_ROWS),
+                    fx.Int32(0),
+                )
+
             for j in range_constexpr(SEGS_PER_LANE):
-                fold = _i32_table(arg_recv_fold_count)[seg0 + fx.Int32(j)]
-                mine = mine + (fold + fx.Int32(_FOLD_CHUNK_ROWS - 1)) // fx.Int32(_FOLD_CHUNK_ROWS)
+                mine = mine + _seg_chunks(seg0 + fx.Int32(j))
             st(lds_sum, tid, mine, scope="workgroup", space=3)
             fx.gpu.barrier()
             if tid == fx.Int32(0):
@@ -240,9 +249,9 @@ def _launch_gemm_combine_nt(
             fx.gpu.barrier()
             first = ld(lds_sum, tid, scope="workgroup", space=3)
             for j in range_constexpr(SEGS_PER_LANE):
-                fold = _i32_table(arg_recv_fold_count)[seg0 + fx.Int32(j)]
-                n_j = (fold + fx.Int32(_FOLD_CHUNK_ROWS - 1)) // fx.Int32(_FOLD_CHUNK_ROWS)
-                st(table, seg0 + fx.Int32(j), first)
+                n_j = _seg_chunks(seg0 + fx.Int32(j))
+                if seg0 + fx.Int32(j) < fx.Int32(NUM_EXPERTS):
+                    st(table, seg0 + fx.Int32(j), first)
                 for c in range(n_j):
                     st(table, fx.Int32(NUM_EXPERTS + 1) + first + c, seg0 + fx.Int32(j))
                 first = first + n_j
